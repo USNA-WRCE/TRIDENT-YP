@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import os
+import sys
 import socket
 import threading
 import time
@@ -12,6 +13,11 @@ from typing import Any
 from aiohttp import web
 from pymavlink import mavutil
 import websockets
+
+# Add /home/ypras/TRIDENT-YP (two levels up) to sys.path
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import sar_missions
 from yp_common.telemetry import (

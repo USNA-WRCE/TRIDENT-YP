@@ -1,3 +1,12 @@
+Hardware configuration setup:
+
+1) Find the shoreside radio of for the Apache. In its LAN port there will likely be a POE connector exposing a battery plug and an ethernet cable/port. Plug the battery into the battery connector and use an ethernet cable to plug the radio into the Pi or laptop.
+2) In a terminal window, run ifconfig on the Pi or laptop to get the IP of the Pi on the Apache network. It should be in the 192.168.53.XX subnet
+
+
+
+
+
 command line syntax to start Apache connector to YPCS
 
 
