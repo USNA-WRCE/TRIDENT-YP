@@ -1,0 +1,41 @@
+import { describe, expect, it } from "vitest";
+import type { Vehicle, VehicleType } from "../types";
+import { assignVehicleIconColors, VEHICLE_ICON_COLORS } from "./vehicleStyle";
+
+function vehicle(vehicle_id: string, vehicle_type: VehicleType = "uav", connected = true): Vehicle {
+  return { vehicle_id, vehicle_type, connected, last_seen: 0 };
+}
+
+describe("vehicle icon colors", () => {
+  it("keeps colors stable, releases disconnected colors, and allocates independently by type", () => {
+    const first = assignVehicleIconColors([vehicle("a"), vehicle("b"), vehicle("boat", "usv")], {});
+    expect(first.a.iconColor).not.toBe(first.b.iconColor);
+    expect(first.boat.iconColor).toBe(first.a.iconColor);
+
+    const updated = assignVehicleIconColors([vehicle("c"), vehicle("b"), vehicle("a", "uav", false), vehicle("boat", "usv")], first);
+    expect(updated.b.iconColor).toBe(first.b.iconColor);
+    expect(updated.c.iconColor).toBe(first.a.iconColor);
+    expect(updated.a.iconColor).toBeUndefined();
+
+    const reconnected = assignVehicleIconColors([vehicle("c"), vehicle("b"), vehicle("a")], updated);
+    expect(new Set(Object.values(reconnected).map((item) => item.iconColor)).size).toBe(3);
+  });
+
+  it("uses every color before repeating and reuses a freed color", () => {
+    const fleet = VEHICLE_ICON_COLORS.map((_, index) => vehicle(`vehicle-${index}`));
+    const first = assignVehicleIconColors(fleet, {});
+    expect(new Set(Object.values(first).map((item) => item.iconColor)).size).toBe(VEHICLE_ICON_COLORS.length);
+    const overflow = assignVehicleIconColors([...fleet, vehicle("overflow")], first);
+    expect(overflow.overflow.iconColor).toBe(first["vehicle-0"].iconColor);
+    const remaining = fleet.filter((item) => item.vehicle_id !== "vehicle-1");
+    const next = assignVehicleIconColors([...remaining, vehicle("overflow"), vehicle("new")], overflow);
+    expect(next.new.iconColor).toBe(first["vehicle-1"].iconColor);
+  });
+
+  it("reassigns when a vehicle changes type and leaves YP uncolored", () => {
+    const first = assignVehicleIconColors([vehicle("a"), vehicle("b", "usv")], {});
+    const next = assignVehicleIconColors([vehicle("a", "usv"), vehicle("b", "usv"), vehicle("yp", "yp")], first);
+    expect(next.a.iconColor).not.toBe(next.b.iconColor);
+    expect(next.yp.iconColor).toBeUndefined();
+  });
+});

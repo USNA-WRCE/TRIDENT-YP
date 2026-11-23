@@ -322,11 +322,11 @@ function vehicleIcon(vehicle: Vehicle, isPhoneViewer: boolean, zoom: number) {
       <div class="marker-wrap${isPhoneViewer ? " phone" : ""}" style="position: absolute; top: 0; left: 0; margin: 0; padding: 0; width: ${finalWidth}px; height: ${finalHeight}px;">
 
         <div class="vehicle-marker ${type}" title="${vehicle.vehicle_id}" style="position: absolute; top: 0; left: 0; margin: 0; padding: 0; width: 100%; height: 100%; --vehicle-color: ${color}; transform: rotate(${heading}deg); transform-origin: center center; display: flex; align-items: center; justify-content: center;">
-          ${vehicleGlyph(type)}
+          ${vehicleGlyph(type, vehicle.iconColor)}
         </div>
 
-        <div class="alt-label" style="position: absolute; bottom: -24px; left: 50%; transform: translateX(-50%); white-space: nowrap; margin: 0; padding: 0;">
-          ${altitude.toFixed(0)} m
+        ${type !== "usv" && type !== "ugv" || hasVideo || lowBattery ? `<div class="alt-label" style="position: absolute; bottom: -24px; left: 50%; transform: translateX(-50%); white-space: nowrap; margin: 0; padding: 0;">
+          ${type !== "usv" && type !== "ugv" ? `${altitude.toFixed(0)} m` : ""}
           ${
             hasVideo
               ? `<span class="video-stream-mark" title="Video stream available"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 10.5v3L21 17V7z"/><rect x="3" y="6" width="12" height="12" rx="2"/></svg></span>`
@@ -337,25 +337,25 @@ function vehicleIcon(vehicle: Vehicle, isPhoneViewer: boolean, zoom: number) {
               ? `<span class="low-battery-mark" title="Low battery"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h15v8H3z"/><path d="M20 10v4"/><path d="M6 11v2"/></svg></span>`
               : ""
           }
-        </div>
+        </div>` : ""}
       </div>
     `,
   });
 }
 
-function vehicleGlyph(type: VehicleType): string {
+function vehicleGlyph(type: VehicleType, color?: string): string {
   const baseUrl = import.meta.env.BASE_URL;
 
   const iconPaths: Record<string, string> = {
-    yp: `${baseUrl}logos/YP.png`,
-    uav: `${baseUrl}logos/MultiRotor.png`,
-    uavf: `${baseUrl}logos/fixedWing.png`,
-    usv: `${baseUrl}logos/USV_orange.png`,
-    ugv: `${baseUrl}logos/UGV.png`,
-    uuv: `${baseUrl}logos/UUV.png`,
+    yp: "YP",
+    uav: "MultiRotor",
+    uavf: "fixedWing",
+    usv: "USV",
+    ugv: "UGV",
+    uuv: "UUV",
   };
 
-  const src = iconPaths[type] ?? iconPaths.uav;
+  const src = `${baseUrl}logos/${iconPaths[type] ?? iconPaths.uav}${color ? `_${color}` : ""}.png`;
 
   return `<img src="${src}" alt="${type}" style="display: block; margin: 0; padding: 0; max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; pointer-events: none;" />`;
 }

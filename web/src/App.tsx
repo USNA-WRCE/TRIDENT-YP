@@ -44,7 +44,7 @@ import { CameraPanel } from "./components/CameraPanel";
 import { VoiceControl } from "./components/VoiceControl";
 import { HistoryExplorer } from "./components/HistoryExplorer";
 import { FitAllControl, FollowYpCenter, SarPatternOverlay, VehicleLayer, WaypointCrosshair, YpRangeRings, type WaypointMarker } from "./components/map/VehicleLayers";
-import { vehicleMarkerColor } from "./utils/vehicleStyle";
+import { assignVehicleIconColors, vehicleMarkerColor } from "./utils/vehicleStyle";
 import { selectYpVehicle } from "./utils/ypVehicle";
 import { commandAckSpeech } from "./utils/voiceFeedback";
 import { WeatherRadarLayer, WindLayer } from "./components/map/OverlayLayers";
@@ -254,7 +254,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       if (payload.op === "snapshot") {
         const snapshotVehicles = payload.vehicles as Vehicle[];
         spokenConnectionStatesRef.current = Object.fromEntries(snapshotVehicles.map((vehicle) => [vehicle.vehicle_id, vehicle.connected]));
-        setVehicles(Object.fromEntries(snapshotVehicles.map((vehicle) => [vehicle.vehicle_id, withLocalVehicleColor(vehicle, localVehicleColorsRef.current)])));
+        setVehicles((current) => assignVehicleIconColors(snapshotVehicles.map((vehicle) => withLocalVehicleColor(vehicle, localVehicleColorsRef.current)), current));
         setMessageLog([]);
         setWaypointMarkers(Object.fromEntries((payload.waypoints as WaypointMarker[] | undefined ?? []).map((waypoint) => [waypoint.vehicle_id, waypoint])));
         setSarPatterns(Object.fromEntries(Object.entries(payload.sar_patterns as Record<string, { pattern_type: string; waypoints: [number, number][] }> | undefined ?? {}).map(([vehicleId, pattern]) => [vehicleId, { patternType: pattern.pattern_type, waypoints: pattern.waypoints }])));
@@ -300,7 +300,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           const newHistory: Position[] = telemetry?.position && pos
             ? [...prevHistory, { latitude: pos.latitude, longitude: pos.longitude, altitude: pos.altitude, stamp }].slice(-500)
             : prevHistory;
-          return { ...current, [incoming.vehicle_id]: { ...incoming, history: newHistory } };
+          return assignVehicleIconColors(Object.values({ ...current, [incoming.vehicle_id]: { ...incoming, history: newHistory } }), current);
         });
         if (payload.message) setMessageLog((current) => [streamMessageFromPayload(payload.message as Parameters<typeof streamMessageFromPayload>[0]), ...current].slice(0, MAX_MESSAGE_LOG));
       }
@@ -496,7 +496,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       lastStep = now;
       const messages = demoSimsRef.current.flatMap((vehicle) => stepDemoVehicle(vehicle, dt, now, demoSimsRef.current));
       const demoVehicles = demoSimsRef.current.map(demoVehicleSnapshot);
-      setVehicles(Object.fromEntries(demoVehicles.map((vehicle) => [vehicle.vehicle_id, vehicle])));
+      setVehicles((current) => assignVehicleIconColors(demoVehicles, current));
       setMessageLog((current) => [...messages.map(streamMessageFromPayload).reverse(), ...current].slice(0, MAX_MESSAGE_LOG));
     };
     tick();
