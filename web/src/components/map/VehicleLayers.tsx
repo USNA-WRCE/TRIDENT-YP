@@ -1,6 +1,6 @@
 import L from "leaflet";
 import { Battery, LocateFixed } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   Circle,
   CircleMarker,
@@ -11,7 +11,7 @@ import {
   useMap,
 } from "react-leaflet";
 import type { Vehicle, VehicleType } from "../../types";
-import { vehicleMarkerColor } from "../../utils/vehicleStyle";
+import { vehicleMarkerColor, vehicleTrailColor } from "../../utils/vehicleStyle";
 
 const LOW_BATTERY_THRESHOLD = 0.25;
 
@@ -35,22 +35,58 @@ export function VehicleLayer({
   mapZoom: number;
   onClick: () => void;
 }) {
+  const markerRef = useRef<L.Marker>(null);
   const position = vehicle.position!;
   const cutoff = Date.now() / 1000 - trailSeconds;
   const trail = (vehicle.history ?? [])
     .filter((point) => !point.stamp || point.stamp >= cutoff)
     .map((point) => [point.latitude, point.longitude] as [number, number]);
   const color = vehicleMarkerColor(vehicle);
+  const trailColor = vehicleTrailColor(vehicle);
+
+  useEffect(() => {
+    const closeIfOutside = (event: MouseEvent) => {
+      const marker = markerRef.current;
+      const element = marker?.getElement();
+      if (marker?.isTooltipOpen() && element && event.target instanceof Node && !element.contains(event.target)) {
+        marker.closeTooltip();
+      }
+    };
+    const closeOnWindowLeave = (event: MouseEvent) => {
+      if (!event.relatedTarget) markerRef.current?.closeTooltip();
+    };
+    const closeOnBlur = () => markerRef.current?.closeTooltip();
+    document.addEventListener("mousemove", closeIfOutside, true);
+    document.addEventListener("mouseout", closeOnWindowLeave, true);
+    window.addEventListener("blur", closeOnBlur);
+    return () => {
+      document.removeEventListener("mousemove", closeIfOutside, true);
+      document.removeEventListener("mouseout", closeOnWindowLeave, true);
+      window.removeEventListener("blur", closeOnBlur);
+    };
+  }, []);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      const marker = markerRef.current;
+      const element = marker?.getElement();
+      if (marker?.isTooltipOpen() && element && !element.matches(":hover, :focus-within")) {
+        marker.closeTooltip();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  });
 
   return (
     <>
       {trail.length > 1 && (
         <Polyline
           positions={trail}
-          pathOptions={{ color, weight: 3, opacity: 0.75 }}
+          pathOptions={{ color: trailColor, weight: 3, opacity: 0.75 }}
         />
       )}
       <Marker
+        ref={markerRef}
         position={[position.latitude, position.longitude]}
         icon={vehicleIcon(vehicle, isPhoneViewer, mapZoom)}
         zIndexOffset={vehicleZIndexOffset(vehicle.vehicle_type)}

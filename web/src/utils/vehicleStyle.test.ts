@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Vehicle, VehicleType } from "../types";
-import { assignVehicleIconColors, VEHICLE_ICON_COLORS } from "./vehicleStyle";
+import { assignVehicleIconColors, VEHICLE_ICON_COLORS, vehicleTrailColor } from "./vehicleStyle";
 
 function vehicle(vehicle_id: string, vehicle_type: VehicleType = "uav", connected = true): Vehicle {
   return { vehicle_id, vehicle_type, connected, last_seen: 0 };
@@ -37,5 +37,11 @@ describe("vehicle icon colors", () => {
     const next = assignVehicleIconColors([vehicle("a", "usv"), vehicle("b", "usv"), vehicle("yp", "yp")], first);
     expect(next.a.iconColor).not.toBe(next.b.iconColor);
     expect(next.yp.iconColor).toBeUndefined();
+  });
+
+  it("uses the connected vehicle icon color for its trail and falls back otherwise", () => {
+    expect(vehicleTrailColor({ ...vehicle("a"), iconColor: "azure" })).toBe("#0284c7");
+    expect(vehicleTrailColor({ ...vehicle("a", "uav", false), iconColor: "azure" })).toBe("#dc2626");
+    expect(vehicleTrailColor({ ...vehicle("yp", "yp"), marker_color: "#123456" })).toBe("#123456");
   });
 });

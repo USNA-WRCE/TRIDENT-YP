@@ -7,6 +7,40 @@ export const VEHICLE_ICON_COLORS = [
   "lavender", "lemon", "mint", "navy", "scarlet", "sky", "turquoise", "vermilion",
 ] as const;
 
+const VEHICLE_TRAIL_COLORS: Record<string, string> = {
+  red: "#dc2626",
+  blue: "#2563eb",
+  green: "#16a34a",
+  orange: "#f97316",
+  yellow: "#eab308",
+  purple: "#9333ea",
+  cyan: "#06b6d4",
+  magenta: "#d946ef",
+  lime: "#84cc16",
+  pink: "#ec4899",
+  teal: "#0d9488",
+  gold: "#ca8a04",
+  violet: "#7c3aed",
+  azure: "#0284c7",
+  amber: "#d97706",
+  aqua: "#06b6d4",
+  chartreuse: "#65a30d",
+  cobalt: "#1d4ed8",
+  crimson: "#dc143c",
+  emerald: "#059669",
+  fuchsia: "#c026d3",
+  indigo: "#4f46e5",
+  jade: "#059669",
+  lavender: "#8b5cf6",
+  lemon: "#ca8a04",
+  mint: "#10b981",
+  navy: "#1e3a8a",
+  scarlet: "#e11d48",
+  sky: "#0ea5e9",
+  turquoise: "#0d9488",
+  vermilion: "#ea580c",
+};
+
 export function assignVehicleIconColors(
   vehicles: Vehicle[],
   previous: Record<string, Vehicle>,
@@ -51,4 +85,10 @@ export function vehicleColor(type: VehicleType): string {
 
 export function vehicleMarkerColor(vehicle: Vehicle): string {
   return vehicle.marker_color ?? vehicleColor(vehicle.vehicle_type);
+}
+
+export function vehicleTrailColor(vehicle: Vehicle): string {
+  return vehicle.connected && vehicle.iconColor
+    ? VEHICLE_TRAIL_COLORS[vehicle.iconColor] ?? vehicleMarkerColor(vehicle)
+    : vehicleMarkerColor(vehicle);
 }
