@@ -44,7 +44,7 @@ import { CameraPanel } from "./components/CameraPanel";
 import { VoiceControl } from "./components/VoiceControl";
 import { HistoryExplorer } from "./components/HistoryExplorer";
 import { FitAllControl, FollowYpCenter, SarPatternOverlay, VehicleLayer, WaypointCrosshair, YpRangeRings, type WaypointMarker } from "./components/map/VehicleLayers";
-import { assignVehicleIconColors, vehicleMarkerColor } from "./utils/vehicleStyle";
+import { assignVehicleIconColors, vehicleMarkerColor, vehicleTrailColor } from "./utils/vehicleStyle";
 import { selectYpVehicle } from "./utils/ypVehicle";
 import { commandAckSpeech } from "./utils/voiceFeedback";
 import { WeatherRadarLayer, WindLayer } from "./components/map/OverlayLayers";
@@ -928,12 +928,12 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               vehicleId={vehicleId}
               patternType={pattern.patternType}
               waypoints={pattern.waypoints}
-              color={(vehicles[vehicleId] as Vehicle | undefined)?.marker_color ?? "#f97316"}
+              color={vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f97316"}
               onClear={() => command(vehicleId, { type: "clear_sar_pattern" })}
             />
           ))}
           {Object.entries(missionPlans).map(([vehicleId, waypoints]) => (
-            waypoints.length > 1 && <Polyline key={`mission-${vehicleId}`} positions={waypoints} pathOptions={{ color: "#2563eb", weight: 3, opacity: 0.9 }} />
+            waypoints.length > 1 && <Polyline key={`mission-${vehicleId}`} positions={waypoints} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#2563eb", weight: 3, opacity: 0.9 }} />
           ))}
           {Object.entries(shipRelativePlans).map(([vehicleId, plan]) => {
             const ship = vehicles[plan.shipVehicleId];
@@ -942,7 +942,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               const global = localToGlobalWaypoint(ship.position!.latitude, ship.position!.longitude, ship.heading!, ship.position!.altitude, waypoint.x, waypoint.y, waypoint.z);
               return [global.latitude, global.longitude];
             });
-            return positions.length > 1 && <Polyline key={`ship-relative-${vehicleId}`} positions={positions} pathOptions={{ color: "#f59e0b", weight: 3, opacity: 0.9 }} />;
+            return positions.length > 1 && <Polyline key={`ship-relative-${vehicleId}`} positions={positions} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f59e0b", weight: 3, opacity: 0.9 }} />;
           })}
           {Object.values(waypointMarkers)
             .filter((waypoint) => !VIEW_MODE || isSimVehicle(waypoint.vehicle_id))

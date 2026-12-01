@@ -267,7 +267,7 @@ export function WaypointCrosshair({
   onDragEnd: () => void;
   onMove: (lat: number, lon: number) => void;
 }) {
-  const color = vehicle ? vehicleMarkerColor(vehicle) : "#0f172a";
+  const color = vehicle ? vehicleTrailColor(vehicle) : "#0f172a";
 
   // Safely fallback to the static waypoint coordinate if the YP or its position is missing
   const lat = waypoint.trackingYP
