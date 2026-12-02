@@ -10,6 +10,8 @@ Shipboard ground station for a Naval Academy Yard Patrol craft. The stack collec
 - [Quick start](#quick-start)
 - [User interface](#user-interface)
 - [Accounts and permissions](#accounts-and-permissions)
+- [Scripting and programmatic control](#scripting-and-programmatic-control)
+- [Voice commands](#voice-commands)
 - [Vehicle connections](#vehicle-connections)
 - [Commanding and mission planning](#commanding-and-mission-planning)
 - [Search and rescue operations](#search-and-rescue-operations)
@@ -28,7 +30,7 @@ Shipboard ground station for a Naval Academy Yard Patrol craft. The stack collec
 
 - `yp-server`: FastAPI service with native vehicle WebSockets, a lightweight rosbridge-compatible WebSocket, REST APIs, on-demand map tile caching, command routing, automatic vehicle deconfliction, InfluxDB logging, and SQLite/JWT account authorization.
 - `web`: React, TypeScript, Leaflet, and Three.js UI with vehicle markers, headings, altitude labels, trails, YP range rings, map layers, commands, mission planning, live messages, login, user management, settings, and video playback.
-- `sim-vehicle`: Configurable simulated UAV, USV, UUV, or UGV. Publishes heartbeat, `NavSatFix`, `Pose`, `BatteryState`, and `MultiDOFJointTrajectory` messages at 5 Hz; supports SAR missions and temporary deconfliction detours.
+- `sim-vehicle`: Configurable simulated UAV, USV, UUV, or UGV. Publishes `telemetry` messages (position, heading, behavior, mode, armed, battery) at 5 Hz and `mission_complete` events; supports SAR missions and temporary deconfliction detours.
 - `sim-umaa`: Loopback UMAA vehicle for testing the ground-station workflow before real DDS topics are available.
 - `yp-gps`: Simulated or serial NMEA YP GPS publisher.
 - `arducopter_ws_bridge`: Hardware WebSocket bridge for real ArduPilot/MAVLink vehicles.
@@ -46,7 +48,7 @@ Shipboard ground station for a Naval Academy Yard Patrol craft. The stack collec
 | `services/server/` | FastAPI backend and authorization/database code |
 | `yp_common/` | Shared SAR geometry and MAVLink mission serialization/upload |
 | `services/sim_vehicle/` | Lightweight simulated vehicles |
-| `services/umaa_bridge/` | UMAA loopback and RTI adapter |
+| `companion_vehicle_software/umaa_piScripts/` | UMAA loopback and RTI adapter |
 | `services/arducopter_ws_bridge/` | ArduPilot WebSocket bridge |
 | `services/yolo_detector/` | Optional YOLO camera detection service |
 | `services/px4_*` and `services/mavros/` | Optional PX4/MAVROS path |
@@ -69,6 +71,7 @@ docker compose up --build
 Open:
 
 - Web UI: `http://localhost:8080`
+- HTTPS web UI: `https://yp.test:8443` after completing the [voice command setup](#voice-commands)
 - API docs: `http://localhost:8000/docs`
 - API root/status links: `http://localhost:8000`
 - InfluxDB: `http://localhost:8086`
@@ -92,7 +95,7 @@ The top bar provides these navigation modes and tools:
 | Local Waypoint Planner | Build ship-relative waypoint trajectories using the current YP position |
 | Vehicle Connections | Connect network MAVLink endpoints or RFD-900 serial radios |
 | Settings | Display, vessel, deconfliction, and MOB configuration |
-| Messages | Live message drawer with per-topic filtering and retained snapshots |
+| Messages | Live message drawer filtered by vehicle and message kind |
 | User Management | Available to accounts with `manage_users` |
 | Logout | End the current session |
 
@@ -128,13 +131,19 @@ The RTK source fields are `rtk_source_type`, `rtk_host_or_port`, `rtk_network_po
 
 ### Flight log export
 
-Users with the `manage_settings` permission can open the disk icon in the top toolbar, choose a duration, and download retained `yp_messages` data. Exports are gzip-compressed JSON Lines (`.jsonl.gz`) files that can be opened with standard tools on Windows, macOS, and Linux. The first decompressed line contains metadata, followed by records with `timestamp`, `vehicle_id`, `vehicle_type`, and `fields`; heartbeat messages are excluded.
+Users with the `manage_settings` permission can open the disk icon in the top toolbar, choose a duration, and download retained `yp_messages` data. Exports are gzip-compressed JSON Lines (`.jsonl.gz`) files that can be opened with standard tools on Windows, macOS, and Linux. The first decompressed line contains metadata, followed by records with `timestamp`, `vehicle_id`, `vehicle_type`, `kind`, and `fields`.
 
 On Linux or macOS, this is a gzip-compressed text file rather than a tar archive. Use `gzip -t flight-log.jsonl.gz` to validate it, then `gzip -dk flight-log.jsonl.gz` to create `flight-log.jsonl` while keeping the compressed file. Do not use `tar -xzf`, which expects a `.tar.gz` archive and can report `missing type keyword in mtree specification` for this file. On Windows, 7-Zip can extract the `.gz` file directly.
 
 Exports do not modify InfluxDB and include only data still retained there. The `message_retention_seconds` setting may remove older records before they can be exported.
 
-By default, `yp-server` also writes a shutdown export when stopped cleanly with Ctrl+C, `docker compose stop`, or `docker compose down`. It saves a gzip-compressed JSON Lines file named `yp-flight-log-<start>-<end>.jsonl.gz` under `data/logs/` (mounted into the container as `/data/logs`). This automatic copy covers the current server run and retained non-heartbeat records. It can be disabled with `LOG_EXPORT_ON_SHUTDOWN=false`; `LOG_EXPORT_DIR` changes the destination. Compose allows 30 seconds for the export to finish during shutdown. A forced kill or unavailable InfluxDB can prevent the file from being written.
+By default, `yp-server` also writes a shutdown export when stopped cleanly with Ctrl+C, `docker compose stop`, or `docker compose down`. It saves a gzip-compressed JSON Lines file named `yp-flight-log-<start>-<end>.jsonl.gz` under `data/logs/` (mounted into the container as `/data/logs`). This automatic copy covers the current server run and retained records. It can be disabled with `LOG_EXPORT_ON_SHUTDOWN=false`; `LOG_EXPORT_DIR` changes the destination. Compose allows 30 seconds for the export to finish during shutdown. A forced kill or unavailable InfluxDB can prevent the file from being written.
+
+### Historical telemetry analysis
+
+Open **Historical Telemetry** from the top toolbar to explore numeric telemetry in OpenMCT. Select a vehicle and time range, then choose **Load history**; available vehicles and time ranges are limited to records still inside the configured InfluxDB retention window. Use **Backup** to load a previously exported `.jsonl` or `.jsonl.gz` flight log into the same explorer. The selected backup is read in the browser and is not uploaded to the server. A vehicle modal's **Analyze Data** button opens its OpenMCT view in a separate window.
+
+Administrators can permanently delete all `yp_messages` telemetry points in the configured InfluxDB bucket from **Settings > Display**. The action requires typing `DELETE`; export any needed records first. It does not remove saved flight-log files, and new telemetry continues to be recorded after deletion.
 
 ### Demo and view-only modes
 
@@ -185,9 +194,109 @@ Administrators open **User Management** from the users icon. The panel creates a
 | `man_overboard` | Mission planning plus MOB dispatch |
 | `admin` | All operational permissions plus settings, connections, video streams, and user management |
 
-Custom permissions: `read_telemetry`, `read_vehicle_status`, `send_waypoint`, `send_rtb`, `set_vehicle_mode`, `cancel_sar`, `arm_disarm`, `create_mission`, `upload_mission`, `search_grid`, `trigger_mob`, `manage_sitl`, `manage_settings`, `manage_video_streams`, and `manage_users`.
+Custom permissions: `read_telemetry`, `read_vehicle_status`, `send_waypoint`, `send_rtb`, `set_vehicle_mode`, `cancel_sar`, `arm_disarm`, `create_mission`, `upload_mission`, `search_grid`, `trigger_mob`, `rc_override`, `manage_sitl`, `manage_settings`, `manage_video_streams`, and `manage_users`. `rc_override` (direct RC channel control from scripts) is only part of the `admin` role and must be granted explicitly otherwise.
 
 Accounts are stored in SQLite at `data/auth/auth.db`, mounted into `yp-server` as `/data/auth/auth.db`. They persist across rebuilds and container recreation. Deleting the database intentionally resets the store to `admin` / `admin`; the database contains password hashes and is excluded from Git.
+
+## Scripting and programmatic control
+
+Programmers can command vehicles and read their state from scripts, in parallel with the web UI. Script commands take exactly the same path as UI commands: waypoints, search grids, and mission routes are drawn on every operator's map, the command is forwarded to the vehicle, and it is logged with `source=api` and the caller's username.
+
+**1. Create a service token** (admin). In `POST /api/auth/service-tokens` give a `name` and either a `permission_level` (default `waypoint_command`) or an explicit `permissions` list, optionally `expires_days` (default 365, max 3650). The response contains the token once; store it like a password. List with `GET /api/auth/service-tokens` and revoke with `DELETE /api/auth/service-tokens/{name}`. Each token is a normal account named `svc-<name>` with the permissions you chose, so the server enforces the same checks as for people. Always set a unique `JWT_SECRET`, since tokens are signed with it.
+
+**2. Send commands.** `POST /api/vehicles/{vehicle_id}/command` with `Authorization: Bearer <token>` and the command as the JSON body:
+
+```bash
+curl -X POST https://server/api/vehicles/boat-01/command \
+  -H "Authorization: Bearer $TRIDENT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"type": "waypoint", "target": {"latitude": 38.98, "longitude": -76.48}}'
+```
+
+A `200` response means the command was queued to the vehicle: `{"ok": true, "delivered": true, "ack": {"command_id", "vehicle_id", "source": "api", "issued_by", "stamp", "command"}}`. The same ack, with the same `command_id`, is broadcast to UIs and `/ws/api`. It confirms delivery to the vehicle bridge, not completion. Errors: `400` invalid command, `401` bad token, `403` missing permission, `404` unknown vehicle, `409` vehicle not connected.
+
+| `type` | Fields | Permission |
+| --- | --- | --- |
+| `waypoint` | `target: {latitude, longitude, altitude?}` | `send_waypoint` |
+| `mission_plan` | `waypoints: [{latitude, longitude, altitude, acceptance_radius_m?, hold_time_s?}]`, `auto_arm_start?`, `force_guided_on_complete?` | `upload_mission` |
+| `ship_relative_trajectory` | `ship_vehicle_id`, `local_waypoints: [{x, y, z, yaw_deg?}]` (x right, y ahead, z up, meters), `arrival_radius_m?`, `update_hz?`, `face_ship?`, `loop_count?`, `hold_last_waypoint?` | `upload_mission` |
+| `ship_relative_circle` | `ship_vehicle_id`, `radius_m` (1-75), `waypoint_count` (3-100, default 8), `altitude_m?` (vertical offset above ship, 0-20000, default 15), `loop_count?` (1-100), `arrival_radius_m?`, `update_hz?`, `face_ship?`, `hold_last_waypoint?` | `upload_mission` |
+| `search_grid` | `lat`, `lon`, `grid_size_m?`, `swath_m?`, `altitude_m?` | `search_grid` |
+| `rtb`, `land_on_boat` | none | `send_rtb` |
+| `arm`, `disarm`, `takeoff` | `takeoff`: `altitude_m?` | `arm_disarm` |
+| `set_mode` | `mode` | `set_vehicle_mode` |
+| `cancel_sar`, `clear_sar_pattern` | none | `cancel_sar` |
+| `set_velocity` | `speed_ms`, `heading_deg`, `vertical_ms?` (up) | `send_waypoint` |
+| `set_heading` | `heading_deg` | `send_waypoint` |
+| `rc_override` | `channels: {"1": 1500, ...}` PWM, `0` releases a channel | `rc_override` |
+
+`set_velocity`, `set_heading`, and `rc_override` are streaming setpoints: the autopilot drops them after a few seconds, so resend them from a control loop. They are currently executed by the BlueBoat bridge and the server-side SITL bridge; other bridges ignore them until the same handlers (see `yp_common/direct_control.py`) are added.
+
+**3. Read state.** `GET /api/fleet/state` and `GET /api/vehicles/{id}/state` (permission `read_telemetry`) return position, heading, estimated velocity (north/east/speed/course, derived by the server from successive fixes), mode, armed state, behavior, battery, GPS fix, and, for one vehicle, its active map overlays. For control loops, connect to the `/ws/api` WebSocket (same bearer header): you get a `snapshot`, then a `state` message on every vehicle update and every `command_ack`; send `{"op": "subscribe", "vehicle_ids": [...]}` to filter. Orientation is limited to heading; bridges do not report roll or pitch.
+
+**4. Use the Python or MATLAB client.** [`clients/python`](clients/python/README.md) and [`clients/matlab`](clients/matlab/README.md) wrap all of the above (`goto`, `rtb`, `mission`, `ship_relative_mission`, `set_velocity`, `rc_override`, `state`) so scripts name the vehicle in each call.
+
+## Voice commands
+
+Voice control uses browser microphone capture and offline Vosk speech recognition on the YP server. The browser sends a short recording over the local network; audio and transcript are held only in memory, are not returned to the browser or logged, and are discarded after command interpretation. The AMD GPU is not required for voice recognition; the optional YOLO detector's ROCm configuration is separate.
+
+Spoken feedback is available from the speaker button in the top bar and is enabled per browser/device. When enabled, Piper reads command previews, whether commands were routed to a vehicle connection, command rejections, vehicle connect/disconnect events, and confirmed land-on-boat touchdown events. A “command sent” announcement confirms routing, not autopilot completion. Speech audio is synthesized locally and returned as uncached WAV; it is not stored. Audio output must be enabled from a user gesture in each browser session.
+
+The initial command set supports takeoff, setting an aerial vehicle's altitude at its current position, grid search, fly-to coordinates, return to the YP-role vessel, and land on the YP-role vessel. Say the vehicle ID, such as “Drone the third” or “Ledger McQueen”. For a location, say latitude and longitude or select a point on the map and refer to “the selected point” or “here”. Commands are checked against the operator's existing command permissions before a preview is returned. Risky actions require confirmation by default; administrators can change this globally in **Settings > Display > Voice command confirmation**.
+
+### Provision the offline model
+
+The model is a one-time setup asset and is excluded from source control. On a computer with internet access, run:
+
+```bash
+python scripts/install_voice_model.py
+```
+
+Copy `data/vosk_models/vosk-model-small-en-us-0.15/` to the same path on the YP server. If the YP server has temporary internet access, run the installer there instead. Rebuild/start the stack with `docker compose up --build`; the model is mounted read-only into `yp-server`.
+
+### Provision the offline TTS voice
+
+The pinned Piper voice is also a one-time setup asset. On a computer with internet access, run:
+
+```bash
+python scripts/install_tts_voice.py
+```
+
+Copy `data/piper_voice/en_US-lessac-medium.onnx` and its matching `.onnx.json` file to the same path on the YP server. The TTS API returns an unavailable message until both files are present. Review the Piper package's GPL-3.0-or-later terms and the [Lessac voice model card](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/lessac/medium) and linked dataset license before redistributing the server image or voice files.
+
+### Enable trusted HTTPS on the offline network
+
+Microphone access from another device requires a secure browser context. Compose includes Caddy with an internal certificate authority and publishes HTTPS on port `8443`; the existing HTTP UI at port `8080` remains available but cannot use the microphone from LAN clients. No public internet or external certificate service is required at runtime.
+
+1. Choose a hostname that resolves to the YP server on operator devices. The default is `yp.test`; add it to the network's internal DNS or each device's hosts file. To change it, set `YP_HOST` in the Compose environment. `HTTPS_PORT` changes the host-side port (default `8443`).
+2. Start the stack, then export Caddy's local root certificate:
+
+    ```bash
+    docker compose up --build -d
+    docker compose cp https-proxy:/data/caddy/pki/authorities/local/root.crt ./trident-yp-root.crt
+    ```
+
+3. Have IT approve and install `trident-yp-root.crt` as a trusted root certificate on every operator device, using a secure channel to distribute the file. Examples:
+
+    ```powershell
+    # Windows, current user
+    certutil -user -addstore Root .\trident-yp-root.crt
+    ```
+
+    ```bash
+    # macOS, current user's login keychain
+    security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db trident-yp-root.crt
+
+    # Debian/Ubuntu Linux, requires administrator approval
+    sudo install -m 0644 trident-yp-root.crt /usr/local/share/ca-certificates/trident-yp-root.crt
+    sudo update-ca-certificates
+    ```
+
+    Most browsers use the operating system trust store; Firefox may need its enterprise-root setting or a separate certificate import. Do not bypass certificate warnings.
+4. Open `https://yp.test:8443` (or the configured hostname and port), sign in, then use the microphone control. Current desktop and mobile browsers with `getUserMedia` and `MediaRecorder` support can use the same workflow; recognition does not depend on browser speech services.
+
+The Caddy CA key and certificates persist in the `caddy-data` Docker volume. Back up and protect that volume. Removing it rotates the local CA and requires distributing the new root certificate to clients. If local CA installation is not permitted, ask IT to issue a certificate for the YP hostname and configure the HTTPS proxy to use the organization's certificate instead.
+
+If the model is missing, speech recognition is unavailable, or a browser lacks microphone support, the voice panel reports an error; it never falls back to a cloud recognition service.
 
 ## Vehicle connections
 
@@ -207,7 +316,7 @@ Open **Vehicle Connections** and use the **Network** tab. Supported connection s
 | UDP output | `udpout:192.168.1.100:14550` | Sends MAVLink datagrams |
 | Serial | `serial:/dev/ttyUSB0:57600` | Native Linux/device passthrough |
 
-Vehicle ID and Camera Host are optional. IDs are derived from the URL when omitted. The bridge detects vehicle frame type from the first heartbeat, streams telemetry at 10 Hz, and supports multiple simultaneous connections.
+Vehicle ID and Camera Host are optional. IDs are derived from the URL when omitted. The bridge detects vehicle frame type from the first heartbeat (fixed-wing frames show as `uavf` with the fixed-wing icon), streams telemetry at 10 Hz, and supports multiple simultaneous connections.
 
 REST API:
 
@@ -240,6 +349,12 @@ To avoid opening a terminal every time you switch a port or baud rate, run `pyth
 
 - `arducopter_ws_bridge` connects a real ArduPilot/MAVLink vehicle over WebSocket and supports waypoint, RTB, SAR, and flight-mode commands.
 - `companion_vehicle_software/arducopter_piScripts/` contains Raspberry Pi ArduPilot bridge variants and configuration.
+- `companion_vehicle_software/arduplane_piScripts/` contains the fixed-wing ArduPlane bridge (`arduplane_bridge_wServer.py`, default vehicle ID `floatplaneYP`, web page on port `8083`) for an RC float plane. It reports vehicle type `uavf` so the UI shows the fixed-wing icon. Its web page matches the ArduCopter bridge and adds a MAVLink connection dropdown (serial, UDP, TCP or custom, so it can connect to ArduPlane SITL), armed state, airspeed and groundspeed. Build a Pi bundle with `python bundle_bridge.py arduplane`. Command behavior:
+  - `waypoint`, `rtb_follow` and `ship_relative_trajectory` use GUIDED reposition and loiter on arrival.
+  - `takeoff` uploads a takeoff mission and runs it in AUTO.
+  - `search_grid`, `mob` and `mission_plan` run as AUTO missions with altitude, lane spacing and arrival radius clamped to fixed-wing limits.
+  - `cancel_sar` switches to LOITER, and `land_on_boat_step` is not supported.
+  - Tunables are environment variables such as `PLANE_MIN_ALT_M`, `PLANE_TAKEOFF_ALT_M` and `PLANE_LOITER_RADIUS_M`. The defaults are untested and have not been flown or run in ArduPlane SITL, so review them before use.
 - `companion_vehicle_software/blueboat_piScripts/` contains BlueBoat bridge variants.
 - `companion_vehicle_software/Hunter_YPEmulator/` contains the YP emulator.
 
@@ -261,7 +376,8 @@ The other standalone bridge utilities are:
 - `services/server/app/main.py`: FastAPI SITL bridge with waypoint, RTB, SAR, mission-upload, and flight-mode support.
 - `services/px4_mavros_bridge/px4_mavros_bridge.py`: ROS/MAVROS to YP bridge with PX4 mode mapping.
 - `companion_vehicle_software/px4_piScripts/px4_bridge_wServer.py`: Companion-computer PX4/MAVLink bridge with a local configuration/status web page and automatic `.ulg` log download on disarm. Configure its `SERVER_WS_URL`, `VEHICLE_ID`, MAVLink endpoint, and baud rate for the vehicle/network; its default values are examples, not portable deployment settings. It installs dependencies from `companion_vehicle_software/px4_piScripts/requirements.txt` and serves its local page on port `8081` by default.
-- `services/umaa_bridge/umaa_bridge.py`: RTI Connext DDS bridge for UMAA vehicles.
+- `companion_vehicle_software/umaa_piScripts/umaa_bridge.py`: UMAA loopback and RTI bridge harness.
+- `companion_vehicle_software/umaa_piScripts/umaa_bridge_wServer.py`: UMAA bridge with local configuration, restart controls, and diagnostics on port `8082`.
 - `companion_vehicle_software/blueboat_piScripts/simplified_bridge.py`: Minimal MAVLink-to-YP telemetry bridge example.
 
 The ArduPilot and BlueBoat `*_wServer.py` companion bridges automatically request the most recently closed DataFlash log when the vehicle disarms. They save `.bin` files on the companion host and list/serve them from the bridge's local web interface; this is separate from the server's InfluxDB JSONL export. Keep the companion host's `flight_logs/` directory and downloaded files managed according to the vehicle's storage policy.
@@ -303,7 +419,7 @@ All bridge types support these command types where the vehicle can execute them:
 | `disarm` | Disarm the vehicle |
 | `takeoff` | Arm (in GUIDED) and take off to `altitude_m` — UAV/UAVF only |
 
-Available mode lists are vehicle-specific. ArduPilot UAVs support `STABILIZE`, `ACRO`, `ALT_HOLD`, `AUTO`, `GUIDED`, `LOITER`, `RTL`, `CIRCLE`, `LAND`, `DRIFT`, `SPORT`, `FLIP`, `AUTOTUNE`, and `POSHOLD`; ArduPilot USV/UGV support `MANUAL`, `GUIDED`, `AUTO`, `RTL`, `LOITER`, and `CIRCLE`; PX4 UAVF supports `MANUAL`, `ALTITUDE_CONTROL`, `POSITION_CONTROL`, `AUTO`, `OFFBOARD`, and `EMERGENCY`.
+Available mode lists are vehicle-specific. ArduPilot UAVs support `STABILIZE`, `ACRO`, `ALT_HOLD`, `AUTO`, `GUIDED`, `LOITER`, `RTL`, `CIRCLE`, `LAND`, `DRIFT`, `SPORT`, `FLIP`, `AUTOTUNE`, and `POSHOLD`; ArduPilot USV/UGV support `MANUAL`, `GUIDED`, `AUTO`, `RTL`, `LOITER`, and `CIRCLE`; PX4 UAVF supports `MANUAL`, `ALTITUDE_CONTROL`, `POSITION_CONTROL`, `AUTO`, `OFFBOARD`, and `EMERGENCY`; ArduPlane UAVF supports `MANUAL`, `FBWA`, `FBWB`, `CRUISE`, `LOITER`, `CIRCLE`, `GUIDED`, `AUTO`, `RTL`, and `TAKEOFF`. The UI picks the UAVF list from the `autopilot` field (`ardupilot` or `px4`) that bridges and SITL connections include in telemetry.
 
 ### Mission Planner
 
@@ -518,11 +634,11 @@ GET /api/deconfliction/conflicts
 
 ### UMAA
 
-The default `sim-umaa` loopback bridge publishes heartbeat, `NavSatFix`, battery, and bridge-status messages, moves toward waypoints, and accepts waypoint, RTB, and SAR commands. Smoke-test it with:
+The default `sim-umaa` loopback bridge publishes `telemetry` (position, battery, mode, behavior) messages and `mission_complete` events, moves toward waypoints, and accepts waypoint, RTB, and SAR commands. Smoke-test it with:
 
 ```bash
 docker compose up --build sim-umaa
-python services/umaa_bridge/sim_umaa_smoke_test.py
+python companion_vehicle_software/umaa_piScripts/sim_umaa_smoke_test.py
 ```
 
 The real RTI shell is enabled with:
@@ -531,7 +647,7 @@ The real RTI shell is enabled with:
 docker compose --profile umaa-real up --build umaa-bridge
 ```
 
-Fill in the vehicle-specific RTI topic map and generated DDS types. See [services/umaa_bridge/README.md](services/umaa_bridge/README.md) for loopback tuning and RTI variables.
+The local configuration and diagnostics page is available at `http://localhost:8082`; Compose persists its settings under `data/umaa/`. The RTI participant and generated DDS type mappings remain explicit integration placeholders, so configuring topic names alone does not create a real vehicle connection. See [companion_vehicle_software/umaa_piScripts/README.md](companion_vehicle_software/umaa_piScripts/README.md) for loopback tuning and RTI variables.
 
 Loopback tuning variables are `LOOPBACK_SPEED_MPS`, `LOOPBACK_TURN_RATE_DPS`, `LOOPBACK_ARRIVAL_RADIUS_M`, `LOOPBACK_BATTERY_DRAIN_PER_M`, and `LOOPBACK_BATTERY_DRAIN_PER_S`. RTI wiring variables include `RTI_DOMAIN_ID`, `RTI_QOS_FILE`, `RTI_SOURCE_GUID`, `RTI_COMMAND_TOPIC`, `RTI_ACK_TOPIC`, `RTI_STATUS_TOPIC`, `RTI_NAVSATFIX_TOPIC`, `RTI_BATTERY_TOPIC`, `RTI_HEARTBEAT_TOPIC`, `RTI_PUBLISHER_NAME`, and `RTI_SUBSCRIBER_NAME`.
 
@@ -563,22 +679,37 @@ Native vehicle clients connect to:
 ws://<server-host>:8000/ws/vehicle/<vehicle_id>
 ```
 
-Messages use ROS-shaped JSON, for example:
+Messages use a compact unified JSON schema. Position, orientation, status, and the vehicle's current behavior travel in one `telemetry` message; optional blocks are omitted when unknown, and partial messages (for example GPS-only) merge into the vehicle's state:
 
 ```json
 {
+  "op": "telemetry",
   "vehicle_id": "uav-alpha",
   "vehicle_type": "uav",
-  "topic": "/vehicles/uav-alpha/navsatfix",
-  "type": "sensor_msgs/msg/NavSatFix",
   "stamp": 1778952000.25,
-  "msg": { "latitude": 38.982, "longitude": -76.483, "altitude": 45.0 }
+  "position": { "latitude": 38.982, "longitude": -76.483, "altitude": 45.0 },
+  "heading": 112.5,
+  "behavior": "search_grid",
+  "mode": "GUIDED",
+  "armed": true,
+  "battery": { "percentage": 0.82, "voltage": 22.4, "current": 11.0 },
+  "gps": { "fix_type": 6, "fix_type_label": "RTK Fixed", "satellites": 18, "h_acc_m": 0.02, "v_acc_m": 0.03 }
 }
 ```
 
-Commands return over the same socket. The YP rosbridge-like endpoint is `ws://<server-host>:8000/ws/rosbridge` and supports `publish`, `subscribe`, `unsubscribe`, and `command`. The PX4 profile uses a real `rosbridge_server` container before converting ROS messages to the native YP contract.
+`behavior` is a free-text description of what the vehicle is doing. Bridges use `idle`, `waypoint`, `search_grid`, `mob_search`, `return_to_boat`, `landing`, `ship_relative_mission`, `absolute_mission`, `takeoff`, and `manual`. The vehicle modal shows it as **Behavior**, and each bridge status page displays it too. One-shot occurrences are separate messages, and they are not behavior transitions:
 
-Supported ROS-shaped message families include `NavSatFix`, `Pose`, `PoseStamped`, `BatteryState`, `Imu`, `MultiDOFJointTrajectory`, `mavros_msgs/State`, and `mavros_msgs/GlobalPositionTarget`.
+```json
+{ "op": "event", "vehicle_id": "uav-alpha", "stamp": 1778952100.0, "event": "mission_complete" }
+```
+
+Supported events are `mission_complete` and `land_on_boat_touchdown`. Builders and the behavior tracker live in `yp_common/telemetry.py`.
+
+InfluxDB stores these in `yp_messages` with tags `vehicle_id`, `vehicle_type`, and `kind` (`telemetry`, `command`, or `event`). Telemetry fields are `latitude`, `longitude`, `altitude`, `heading`, `behavior`, `mode`, `armed`, `battery_percentage`, `battery_voltage`, `battery_current`, `gps_fix_type`, `gps_satellites`, `gps_h_acc_m`, and `gps_v_acc_m`; these names are what OpenMCT plots. Data written before this schema change keeps its old tags and does not group with new points.
+
+Commands return over the same socket. The YP rosbridge-like endpoint is `ws://<server-host>:8000/ws/rosbridge` and supports `subscribe`, `unsubscribe`, and `command`; subscribers receive `/vehicles/<id>/navsatfix` and `/vehicles/<id>/commands`. Inbound `publish` is no longer accepted. The PX4 profile uses a real `rosbridge_server` container before the bridge aggregates ROS messages into native `telemetry` messages.
+
+Supported ROS-shaped message families include `mavros_msgs/State`, `NavSatFix`, `BatteryState`, and `mavros_msgs/GlobalPositionTarget`, which the MAVROS bridges consume to build `telemetry` messages.
 
 ## Maps, GPS, and configuration
 
@@ -598,7 +729,7 @@ CIRCLE_RIGHT_LON: "-76.479393"
 CIRCLE_CW: "true"
 ```
 
-For real NMEA GPS, use `GPS_MODE: serial`, set `SERIAL_PORT` and `BAUD_RATE`, and pass the device through to the container. The publisher provides YP `NavSatFix`, `Pose`, `BatteryState`, and heartbeat messages.
+For real NMEA GPS, use `GPS_MODE: serial`, set `SERIAL_PORT` and `BAUD_RATE`, and pass the device through to the container. The provider publishes YP `telemetry` messages (position, heading, battery, behavior).
 
 ### Map tiles
 
@@ -662,7 +793,7 @@ Runtime viewing caches only tiles requested by the active viewport. It does not 
 | `px4-yp-bridge` | `SETPOINT_HZ` | `5` | Setpoint rate |
 | `px4-yp-bridge` | `AUTO_ARM_OFFBOARD` | `true` | Arm and request Offboard |
 | `px4-yp-bridge` | `GLOBAL_SETPOINT_FRAME` | `6` | MAVROS coordinate frame |
-| `px4-yp-bridge` | `DISCOVER_MAVROS_TOPICS` | `true` | Discover `/mavros/...` topics |
+| `px4-yp-bridge` | `TELEMETRY_HZ` | `5` | Telemetry send rate |
 
 ## Development
 

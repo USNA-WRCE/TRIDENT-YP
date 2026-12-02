@@ -3,6 +3,7 @@ import json
 import math
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,12 @@ from typing import Any
 from aiohttp import web
 import websockets
 from pymavlink import mavutil
+
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from yp_common.telemetry import BEHAVIOR_IDLE, build_telemetry, gps_block_from_mavlink
 
 CONFIG_PATH = Path("config.json")
 
@@ -37,6 +44,7 @@ LOG_DIR = Path(os.getenv("LOG_DOWNLOAD_DIR", "flight_logs"))
 LOG_REQUEST_TIMEOUT_S = 5.0
 LOG_CHUNK_BYTES = 90  # MAVLink LOG_DATA payload size
 LOG_CHUNK_MAX_RETRIES = 8
+LOG_DOWNLOAD_TOTAL_TIMEOUT_S = 180.0
 _cube_master = None  # most recent mavutil connection, used by the shutdown disarm/download sequence
 
 # Shared Live Telemetry & Connection Status
@@ -46,6 +54,8 @@ system_status = {
     "ws_connected": False,
     "ws_status": "Connecting...",
     "flight_mode": "UNKNOWN",
+    "armed": False,
+    "behavior": BEHAVIOR_IDLE,
     "gps_status": "No Fix",
     "satellites": 0,
     "last_hb_time": 0,
@@ -114,8 +124,16 @@ HTML_TEMPLATE = """
                 <div class="diag-value"><span id="ws_status" class="badge badge-offline">Offline</span></div>
             </div>
             <div class="diag-item">
+                <div class="diag-label">Arm Status</div>
+                <div class="diag-value"><span id="arm_status" class="badge badge-offline">Unknown</span></div>
+            </div>
+            <div class="diag-item">
                 <div class="diag-label">Flight Mode</div>
                 <div class="diag-value" id="flight_mode" style="color: #38bdf8;">UNKNOWN</div>
+            </div>
+            <div class="diag-item">
+                <div class="diag-label">Behavior</div>
+                <div class="diag-value" id="behavior" style="color: #a78bfa;">idle</div>
             </div>
             <div class="diag-item">
                 <div class="diag-label">GPS Status</div>
@@ -148,14 +166,14 @@ HTML_TEMPLATE = """
         <button type="submit">Save & Restart Telemetry Stream</button>
     </form>
 
-    <h2>Flight Logs</h2>
-    <div class="diag-card">
+    <!-- h2>Flight Logs</h2 -->
+    <!-- div class="diag-card">
         <div class="log-row">
             <select id="log_select"><option value="">Loading...</option></select>
             <button type="button" onclick="downloadSelectedLog()">Download</button>
         </div>
         <div id="log_empty" class="log-empty" style="display: none; margin-top: 10px;">No flight logs found on this device yet. A log is saved here when this program is stopped (Ctrl+C or service stop).</div>
-    </div>
+    </div -->
 
     <script>
         async function fetchStatus() {{
@@ -171,7 +189,12 @@ HTML_TEMPLATE = """
                 wsElem.innerText = data.ws_status;
                 wsElem.className = 'badge ' + (data.ws_connected ? 'badge-online' : 'badge-offline');
 
+                const armElem = document.getElementById('arm_status');
+                armElem.innerText = !data.cube_connected ? 'Unknown' : (data.armed ? 'Armed' : 'Disarmed');
+                armElem.className = 'badge ' + (data.cube_connected && data.armed ? 'badge-online' : 'badge-offline');
+
                 document.getElementById('flight_mode').innerText = data.flight_mode;
+                document.getElementById('behavior').innerText = data.behavior.replace(/_/g, ' ');
                 
                 const gpsText = data.gps_status + (data.satellites > 0 ? ` (${{data.satellites}} Sats)` : '');
                 document.getElementById('gps_status').innerText = gpsText;
@@ -188,7 +211,7 @@ HTML_TEMPLATE = """
             return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
         }}
 
-        async function fetchLogs() {{
+        /* async function fetchLogs() {{
             try {{
                 const res = await fetch('/api/logs');
                 const logs = await res.json();
@@ -212,15 +235,17 @@ HTML_TEMPLATE = """
                 if (logs.some(log => log.name === previous)) select.value = previous;
             }} catch (e) {{ console.error("Failed fetching logs", e); }}
         }}
+        */
 
-        function downloadSelectedLog() {{
+        /* function downloadSelectedLog() {{
             const select = document.getElementById('log_select');
             if (!select.value) return;
             window.location.href = '/logs/' + encodeURIComponent(select.value);
         }}
+        */
 
-        setInterval(fetchLogs, 5000);
-        fetchLogs();
+        // setInterval(fetchLogs, 5000);
+        // fetchLogs();
     </script>
 </body>
 </html>
@@ -293,25 +318,6 @@ async def start_web_server():
 
 # --- Helpers ---
 
-def ros_stamp() -> tuple[int, int, float]:
-    stamp = time.time()
-    sec = int(stamp)
-    return sec, int((stamp - sec) * 1_000_000_000), stamp
-
-def yaw_to_quaternion(yaw_deg: float) -> dict[str, float]:
-    half = math.radians(yaw_deg) / 2.0
-    return {"x": 0.0, "y": 0.0, "z": math.sin(half), "w": math.cos(half)}
-
-def wrap(vehicle_id: str, topic_suffix: str, msg_type: str, stamp: float, msg: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "vehicle_id": vehicle_id,
-        "vehicle_type": "yp",
-        "topic": f"/vehicles/{vehicle_id}/{topic_suffix}",
-        "type": msg_type,
-        "stamp": stamp,
-        "msg": msg,
-    }
-
 def get_gps_fix_label(fix_type: int) -> str:
     fix_map = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
     return fix_map.get(fix_type, f"Fix {fix_type}")
@@ -339,14 +345,14 @@ def _force_arm_for_logging(master) -> None:
     except Exception as exc:
         print(f"[ARM] Force-arm request failed: {exc}")
 
-def _download_latest_dataflash_log(master, vehicle_id: str) -> None:
+def _download_latest_dataflash_log(master, vehicle_id: str, stop: threading.Event) -> None:
     """Fetch the flight controller's most recently closed dataflash log over MAVLink."""
     try:
         master.mav.log_request_list_send(master.target_system, master.target_component, 0, 0xFFFF)
         log_id = None
         log_size = None
         deadline = time.time() + LOG_REQUEST_TIMEOUT_S
-        while time.time() < deadline:
+        while time.time() < deadline and not stop.is_set():
             entry = master.recv_match(type="LOG_ENTRY", blocking=True, timeout=1.0)
             if entry is None:
                 continue
@@ -363,15 +369,25 @@ def _download_latest_dataflash_log(master, vehicle_id: str) -> None:
         data = bytearray(log_size)
         offset = 0
         retries = 0
+        # Request the whole remainder once; the Cube streams chunks. Re-request from the gap on stall/loss.
+        need_request = True
         while offset < log_size:
-            count = min(LOG_CHUNK_BYTES, log_size - offset)
-            master.mav.log_request_data_send(master.target_system, master.target_component, log_id, offset, count)
+            if stop.is_set():
+                return
+            if need_request:
+                master.mav.log_request_data_send(master.target_system, master.target_component, log_id, offset, log_size - offset)
+                need_request = False
             chunk = master.recv_match(type="LOG_DATA", blocking=True, timeout=2.0)
-            if chunk is None or chunk.id != log_id or chunk.ofs != offset:
+            if chunk is None or chunk.id != log_id:
                 retries += 1
                 if retries > LOG_CHUNK_MAX_RETRIES:
                     print(f"[LOG] Download of log {log_id} for {vehicle_id} timed out at offset {offset}/{log_size}")
                     return
+                need_request = True
+                continue
+            if chunk.ofs != offset:
+                if chunk.ofs > offset:
+                    need_request = True
                 continue
             retries = 0
             chunk_len = min(chunk.count, log_size - offset)
@@ -398,44 +414,38 @@ async def _disarm_and_download_log(vehicle_id: str) -> None:
             mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
             0, 21196, 0, 0, 0, 0, 0,
         )
-        print("[SHUTDOWN] Disarm sent; waiting for the Cube to close its log...")
-        await asyncio.sleep(2.0)
-        await asyncio.wait_for(asyncio.to_thread(_download_latest_dataflash_log, master, vehicle_id), timeout=30.0)
-    except asyncio.TimeoutError:
-        print("[SHUTDOWN] Flight log download timed out.")
+        #print("[SHUTDOWN] Disarm sent; waiting for the Cube to close its log...")
+        print("[SHUTDOWN] Disarm sent.")
+        # await asyncio.sleep(2.0)
+        # stop = threading.Event()
+        # worker = threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id, stop), daemon=True)
+        # worker.start()
+        # deadline = time.time() + LOG_DOWNLOAD_TOTAL_TIMEOUT_S
+        # while worker.is_alive():
+        #    if time.time() > deadline:
+        #        stop.set()
+        #        print("[SHUTDOWN] Flight log download timed out.")
+        #        break
+        #    await asyncio.sleep(0.2)
     except Exception as exc:
         print(f"[SHUTDOWN] Disarm/log download failed: {exc}")
 
 # --- Decoupled Connection Tasks ---
 
+MOVING_SPEED_MPS = 0.5
+
 def queue_telemetry(vehicle_id: str, lat: float, lon: float, alt: float, heading: float, speed: float):
-    sec, nanosec, stamp = ros_stamp()
-    messages = [
-        wrap(vehicle_id, "heartbeat", "yp_ground_station/msg/Heartbeat", stamp, {"mode": system_status["flight_mode"], "armed": True}),
-        wrap(
-            vehicle_id, "navsatfix", "sensor_msgs/msg/NavSatFix", stamp,
-            {
-                "header": {"stamp": {"sec": sec, "nanosec": nanosec}, "frame_id": "yp_gps"},
-                "status": {"status": 0, "service": 1},
-                "latitude": lat, "longitude": lon, "altitude": alt,
-                "position_covariance": [0.0] * 9, "position_covariance_type": 0,
-                "heading": heading, "speed_mps": speed,
-            },
-        ),
-        wrap(
-            vehicle_id, "pose", "geometry_msgs/msg/Pose", stamp,
-            {
-                "position": {"x": 0.0, "y": 0.0, "z": alt},
-                "orientation": yaw_to_quaternion(heading),
-                "heading": heading,
-            },
-        ),
-    ]
-    for msg in messages:
-        try:
-            telemetry_queue.put_nowait(msg)
-        except asyncio.QueueFull:
-            pass # Drop oldest messages if WebSocket is down and queue is full
+    behavior = "underway" if speed > MOVING_SPEED_MPS else BEHAVIOR_IDLE
+    system_status["behavior"] = behavior
+    msg = build_telemetry(
+        vehicle_id, "yp",
+        latitude=lat, longitude=lon, altitude=alt, heading=heading,
+        behavior=behavior, mode=system_status["flight_mode"], armed=True,
+    )
+    try:
+        telemetry_queue.put_nowait(msg)
+    except asyncio.QueueFull:
+        pass # Drop messages if WebSocket is down and queue is full
 
 async def _ws_send_loop(ws):
     # Continuously pull from the telemetry queue and send
@@ -537,6 +547,7 @@ async def mavlink_loop(current_config: dict):
                 system_status["cube_connected"] = True
                 system_status["cube_status"] = "Connected"
                 system_status["last_hb_time"] = time.time()
+                system_status["armed"] = bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                 try:
                     system_status["flight_mode"] = master.flightmode
                 except Exception:
@@ -588,6 +599,7 @@ async def mavlink_loop(current_config: dict):
                             system_status["cube_connected"] = True
                             system_status["cube_status"] = "Connected"
                             system_status["last_hb_time"] = time.time()
+                            system_status["armed"] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                             try:
                                 system_status["flight_mode"] = master.flightmode
                             except Exception:
@@ -595,24 +607,11 @@ async def mavlink_loop(current_config: dict):
 
                     elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
                         fix_type = getattr(msg, "fix_type", 0)
-                        eph = getattr(msg, "eph", 65535)
-                        epv = getattr(msg, "epv", 65535)
-                        h_acc = getattr(msg, "h_acc", None)
-                        v_acc = getattr(msg, "v_acc", None)
                         satellites_visible = getattr(msg, "satellites_visible", 255)
                         system_status["gps_status"] = get_gps_fix_label(fix_type)
                         system_status["satellites"] = satellites_visible
                         try:
-                            telemetry_queue.put_nowait(wrap(
-                                v_id, "gps_fix", "mavlink/GPS_RAW_INT", time.time(),
-                                {
-                                    "fix_type": fix_type,
-                                    "fix_type_label": get_gps_fix_label(fix_type),
-                                    "satellites_visible": satellites_visible if satellites_visible != 255 else None,
-                                    "horizontal_accuracy_m": (h_acc / 1000.0) if h_acc else ((eph / 100.0) if eph != 65535 else None),
-                                    "vertical_accuracy_m": (v_acc / 1000.0) if v_acc else ((epv / 100.0) if epv != 65535 else None),
-                                },
-                            ))
+                            telemetry_queue.put_nowait(build_telemetry(v_id, "yp", gps=gps_block_from_mavlink(msg)))
                         except asyncio.QueueFull:
                             pass
 
@@ -643,8 +642,14 @@ async def main():
     await start_web_server()
 
     loop = asyncio.get_running_loop()
+    def _on_signal():
+        if shutdown_event.is_set():
+            print("Forced exit.")
+            os._exit(1)
+        shutdown_event.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, shutdown_event.set)
+        loop.add_signal_handler(sig, _on_signal)
 
     while True:
         reconnect_event.clear()

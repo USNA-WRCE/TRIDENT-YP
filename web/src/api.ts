@@ -9,12 +9,12 @@ export interface ServerSettings {
   rtb_stern_distance_m?: number;
   rtb_altitude_m?: number;
   rtb_yp_safe_distance_m?: number;
-  land_on_boat_hover_clearance_m?: number;
   land_on_boat_descent_rate_ms?: number;
   land_on_boat_pad_offset_m?: number;
   land_on_boat_alignment_radius_m?: number;
   land_on_boat_auto_disarm?: boolean;
   land_on_boat_touchdown_dwell_s?: number;
+  voice_confirmation_mode?: "risky" | "all" | "none";
   yp_role_vehicle_id?: string | null;
   trail_seconds?: number;
   show_yp_range_rings?: boolean;
@@ -385,6 +385,32 @@ export async function exportFlightLog(lastHours: number): Promise<Response> {
   return response;
 }
 
+export async function deleteInfluxData(): Promise<void> {
+  const response = await apiFetch("/api/influxdb/data", {
+    method: "DELETE",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ confirmation: "DELETE" }),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(payload.error ?? `InfluxDB data deletion failed: ${response.status}`);
+  }
+}
+
+export interface HistoricalVehicleCatalog {
+  vehicles: string[];
+  retention_seconds: number;
+}
+
+export async function listHistoricalVehicles(): Promise<HistoricalVehicleCatalog> {
+  const response = await apiFetch("/api/openmct/vehicles", { headers: getAuthHeaders() });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(payload.error ?? `historical vehicle list failed: ${response.status}`);
+  }
+  return response.json();
+}
+
 // ===== Deconfliction API =====
 
 export interface DeconflictionSettings {
@@ -438,6 +464,49 @@ export function sendCommand(ws: WebSocket | null, vehicleId: string, command: Co
       command,
     }),
   );
+}
+
+export interface VoiceCommandPreview {
+  vehicle_id: string;
+  command: Command;
+  summary: string;
+  requires_confirmation: boolean;
+}
+
+export async function interpretVoiceCommand(
+  audio: Blob,
+  selectedLocation: { latitude: number; longitude: number } | null,
+): Promise<VoiceCommandPreview> {
+  const query = new URLSearchParams();
+  if (selectedLocation) {
+    query.set("selected_latitude", String(selectedLocation.latitude));
+    query.set("selected_longitude", String(selectedLocation.longitude));
+  }
+  const queryString = query.toString();
+  const suffix = queryString ? `?${queryString}` : "";
+  const response = await apiFetch(`/api/voice/interpret${suffix}`, {
+    method: "POST",
+    headers: { "Content-Type": audio.type || "application/octet-stream" },
+    body: audio,
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    throw new Error(result.error ?? `Voice command failed: ${response.status}`);
+  }
+  return result as VoiceCommandPreview;
+}
+
+export async function synthesizeVoiceFeedback(text: string): Promise<ArrayBuffer> {
+  const response = await apiFetch("/api/voice/speak", {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ text }),
+  });
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result.error ?? `Spoken feedback failed: ${response.status}`);
+  }
+  return response.arrayBuffer();
 }
 
 export interface MobResult {
@@ -515,10 +584,11 @@ export async function connectSITL(url: string, vehicleId?: string, cameraHost?: 
 }
 
 export async function disconnectSITL(vehicleId: string): Promise<void> {
-  await apiFetch(`/api/sitl/${encodeURIComponent(vehicleId)}`, {
+  const response = await apiFetch(`/api/sitl/${encodeURIComponent(vehicleId)}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
+  if (!response.ok) throw new Error(`vehicle disconnect failed: ${response.status}`);
 }
 
 // ---------------------------------------------------------------------------

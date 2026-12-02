@@ -64,13 +64,14 @@ class APIContractTests(DatabaseTestCase):
             self.assertEqual(ui.receive_json()["op"], "snapshot")
             with self.client.websocket_connect("/ws/vehicle/boat-01") as vehicle:
                 vehicle.send_json({
-                    "vehicle_type": "usv", "topic": "/vehicles/boat-01/navsatfix",
-                    "type": "sensor_msgs/msg/NavSatFix",
-                    "msg": {"latitude": 38.9, "longitude": -76.4, "altitude": 1, "heading": 45},
+                    "op": "telemetry", "vehicle_type": "usv", "behavior": "waypoint",
+                    "position": {"latitude": 38.9, "longitude": -76.4, "altitude": 1}, "heading": 45,
                 })
                 update = ui.receive_json()
                 self.assertEqual(update["op"], "vehicle_update")
                 self.assertEqual(update["vehicle"]["position"]["latitude"], 38.9)
+                self.assertEqual(update["vehicle"]["behavior"], "waypoint")
+                self.assertEqual(update["vehicle"]["heading"], 45)
                 self.assertNotIn("history", update["vehicle"])
                 command = {"type": "waypoint", "target": {"latitude": 38.91, "longitude": -76.41, "altitude": 10}}
                 ui.send_json({"op": "command", "vehicle_id": "boat-01", "command": command})
@@ -86,16 +87,92 @@ class APIContractTests(DatabaseTestCase):
         self.assertNotIn("boat-01", main.vehicle_queues)
         self.assertEqual(self.client.get("/api/vehicles/boat-01").status_code, 404)
 
-    def test_rosbridge_publish_updates_subscribers_and_http_vehicle_state(self):
+    def test_gps_only_telemetry_merges_into_vehicle_state(self):
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            with self.client.websocket_connect("/ws/vehicle/boat-01") as vehicle:
+                vehicle.send_json({"op": "telemetry", "position": {"latitude": 38.9, "longitude": -76.4, "altitude": 0}, "behavior": "idle"})
+                ui.receive_json()
+                vehicle.send_json({"op": "telemetry", "behavior": "idle", "gps": {"fix_type": 6, "fix_type_label": "RTK Fixed", "satellites": 18, "h_acc_m": 0.02}})
+                update = ui.receive_json()["vehicle"]
+        self.assertEqual(update["position"]["latitude"], 38.9)
+        self.assertEqual(update["gps_fix"]["fix_type_label"], "RTK Fixed")
+        self.assertEqual(update["gps_fix"]["satellites_visible"], 18)
+
+    def test_touchdown_event_is_broadcast_to_ui(self):
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            with self.client.websocket_connect("/ws/vehicle/uav-01") as vehicle:
+                vehicle.send_json({"op": "event", "event": "land_on_boat_touchdown"})
+                self.assertEqual(ui.receive_json(), {"op": "land_on_boat_touchdown", "vehicle_id": "uav-01"})
+                event = ui.receive_json()
+        self.assertEqual(event["op"], "event")
+        self.assertEqual(event["vehicle_id"], "uav-01")
+        self.assertEqual(event["vehicle_type"], "uav")
+        self.assertEqual(event["event"], "land_on_boat_touchdown")
+        self.assertIsInstance(event["stamp"], (int, float))
+
+    def test_mission_complete_event_is_broadcast_to_ui(self):
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            with self.client.websocket_connect("/ws/vehicle/uav-01") as vehicle:
+                vehicle.send_json({"op": "event", "event": "mission_complete"})
+                event = ui.receive_json()
+        self.assertEqual(event["op"], "event")
+        self.assertEqual(event["vehicle_id"], "uav-01")
+        self.assertEqual(event["vehicle_type"], "uav")
+        self.assertEqual(event["event"], "mission_complete")
+        self.assertIsInstance(event["stamp"], (int, float))
+
+    def test_behavior_command_clears_shared_waypoint_for_all_uis(self):
+        main.shared_waypoints["uav-01"] = {"vehicle_id": "uav-01", "latitude": 1.0, "longitude": 2.0}
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            asyncio.run(main.route_command("uav-01", {"type": "search_grid"}, "ui"))
+            messages = [ui.receive_json() for _ in range(2)]
+        self.assertIn({"op": "waypoint_cleared", "vehicle_id": "uav-01"}, messages)
+        self.assertNotIn("uav-01", main.shared_waypoints)
+
+    def test_cancel_sar_ack_reports_whether_an_active_sar_pattern_was_cleared(self):
+        for active_pattern in (True, False):
+            with self.subTest(active_pattern=active_pattern):
+                queue = asyncio.Queue()
+                if active_pattern:
+                    main.shared_sar_patterns["uav-01"] = {
+                        "pattern_type": "search_grid",
+                        "waypoints": [[38.9, -76.4]],
+                    }
+                else:
+                    main.shared_sar_patterns.pop("uav-01", None)
+
+                broadcast = AsyncMock()
+                with patch.dict(main.vehicle_queues, {"uav-01": queue}), patch.object(
+                    main, "broadcast_ui", broadcast,
+                ), patch.object(main, "broadcast_ros", AsyncMock()), patch.object(
+                    main, "write_influx",
+                ), patch.object(main, "_stop_rtb_follow", AsyncMock()), patch.object(
+                    main, "_stop_land_on_boat", AsyncMock(),
+                ):
+                    asyncio.run(main.route_command("uav-01", {"type": "cancel_sar"}, "ui"))
+
+                ack = next(
+                    call.args[0]
+                    for call in broadcast.await_args_list
+                    if call.args[0].get("op") == "command_ack"
+                )
+                self.assertIs(ack["sar_cancelled"], active_pattern)
+
+    def test_rosbridge_subscriber_receives_navsatfix_derived_from_telemetry(self):
         topic = "/vehicles/boat-01/navsatfix"
         with self.client.websocket_connect("/ws/rosbridge") as ros:
             self.assertEqual(ros.receive_json()["op"], "status")
             ros.send_json({"op": "subscribe", "topic": topic})
             self.assertEqual(ros.receive_json()["op"], "status")
-            message = {"latitude": 38.9, "longitude": -76.4, "altitude": 0}
-            ros.send_json({"op": "publish", "topic": topic, "type": "sensor_msgs/msg/NavSatFix", "msg": message})
-            self.assertEqual(ros.receive_json(), {"op": "publish", "topic": topic, "type": "sensor_msgs/msg/NavSatFix", "msg": message})
-            self.assertEqual(self.client.get("/api/vehicles/boat-01").json()["position"], message)
+            with self.client.websocket_connect("/ws/vehicle/boat-01") as vehicle:
+                vehicle.send_json({"op": "telemetry", "position": {"latitude": 38.9, "longitude": -76.4, "altitude": 0}})
+                published = ros.receive_json()
+            self.assertEqual(published["topic"], topic)
+            self.assertEqual(published["msg"]["latitude"], 38.9)
 
     def test_local_planner_requires_mission_permission(self):
         auth.create_user("viewer", "password", "view_only")
@@ -115,6 +192,26 @@ class APIContractTests(DatabaseTestCase):
 
 
 class VehicleConnectionCleanupTests(unittest.IsolatedAsyncioTestCase):
+    def test_sitl_sar_completion_does_not_clear_newer_behavior(self):
+        with patch.dict(main._sitl_behavior, {}, clear=True), patch.dict(
+            main._sitl_behavior_versions, {}, clear=True,
+        ):
+            main._set_sitl_behavior("sitl-uav", "search_grid")
+            behavior, version = main._sitl_behavior_snapshot("sitl-uav")
+
+            main._set_sitl_behavior("sitl-uav", "search_grid")
+            main._finish_sitl_behavior("sitl-uav", behavior, version)
+            self.assertEqual(main._sitl_behavior_snapshot("sitl-uav")[0], "search_grid")
+
+            behavior, version = main._sitl_behavior_snapshot("sitl-uav")
+            main._finish_sitl_behavior("sitl-uav", behavior, version)
+            self.assertEqual(main._sitl_behavior_snapshot("sitl-uav")[0], main.BEHAVIOR_IDLE)
+
+    def test_sitl_rtk_corrections_do_not_cancel_ship_relative_plan(self):
+        self.assertFalse(main._sitl_command_cancels_ship_relative("rtcm_data"))
+        self.assertFalse(main._sitl_command_cancels_ship_relative("ship_relative_trajectory"))
+        self.assertTrue(main._sitl_command_cancels_ship_relative("waypoint"))
+
     def test_sitl_ship_relative_dispatch_sends_and_completes_waypoint(self):
         now = time.time()
         ship_lat, ship_lon = 38.9, -76.4
@@ -226,13 +323,15 @@ class VehicleConnectionCleanupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(output.getvalue().count("Reached final waypoint"), 1)
 
     async def test_sar_path_is_computed_once_and_only_simulators_receive_navigation_points(self):
-        for vehicle_id in ("sim-drone", "hardware-drone"):
+        for vehicle_id in ("sim-drone", "UAV", "hardware-drone"):
             with self.subTest(vehicle_id=vehicle_id):
                 command = {"type": "search_grid", "lat": 38.9, "lon": -76.4}
                 queue = asyncio.Queue()
                 with patch.dict(main.vehicle_queues, {vehicle_id: queue}, clear=True), patch.dict(
                     main.vehicles, {}, clear=True,
                 ), patch.dict(main.shared_sar_patterns, {}, clear=True), patch.object(
+                    main, "_simulated_vehicle_ids", {"UAV"},
+                ), patch.object(
                     main, "broadcast_ui", AsyncMock(),
                 ) as broadcast, patch.object(main, "write_influx"), patch.object(
                     main, "broadcast_ros", AsyncMock(),
@@ -244,7 +343,7 @@ class VehicleConnectionCleanupTests(unittest.IsolatedAsyncioTestCase):
                     pattern = broadcast.await_args_list[0].args[0]
                     self.assertEqual(pattern["waypoints"], [[38.9, -76.4], [38.91, -76.41]])
                     delivered_command = queue.get_nowait()["command"]
-                    if vehicle_id.startswith("sim-"):
+                    if vehicle_id in ("sim-drone", "UAV"):
                         self.assertEqual(delivered_command["sim_waypoints"], [[38.9, -76.4, 30], [38.91, -76.41, 30]])
                     else:
                         self.assertNotIn("sim_waypoints", delivered_command)

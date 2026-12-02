@@ -1,6 +1,6 @@
 import L from "leaflet";
 import { Battery, LocateFixed } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   Circle,
   CircleMarker,
@@ -11,7 +11,7 @@ import {
   useMap,
 } from "react-leaflet";
 import type { Vehicle, VehicleType } from "../../types";
-import { vehicleMarkerColor } from "../../utils/vehicleStyle";
+import { vehicleMarkerColor, vehicleTrailColor } from "../../utils/vehicleStyle";
 
 const LOW_BATTERY_THRESHOLD = 0.25;
 
@@ -35,22 +35,58 @@ export function VehicleLayer({
   mapZoom: number;
   onClick: () => void;
 }) {
+  const markerRef = useRef<L.Marker>(null);
   const position = vehicle.position!;
   const cutoff = Date.now() / 1000 - trailSeconds;
   const trail = (vehicle.history ?? [])
     .filter((point) => !point.stamp || point.stamp >= cutoff)
     .map((point) => [point.latitude, point.longitude] as [number, number]);
   const color = vehicleMarkerColor(vehicle);
+  const trailColor = vehicleTrailColor(vehicle);
+
+  useEffect(() => {
+    const closeIfOutside = (event: MouseEvent) => {
+      const marker = markerRef.current;
+      const element = marker?.getElement();
+      if (marker?.isTooltipOpen() && element && event.target instanceof Node && !element.contains(event.target)) {
+        marker.closeTooltip();
+      }
+    };
+    const closeOnWindowLeave = (event: MouseEvent) => {
+      if (!event.relatedTarget) markerRef.current?.closeTooltip();
+    };
+    const closeOnBlur = () => markerRef.current?.closeTooltip();
+    document.addEventListener("mousemove", closeIfOutside, true);
+    document.addEventListener("mouseout", closeOnWindowLeave, true);
+    window.addEventListener("blur", closeOnBlur);
+    return () => {
+      document.removeEventListener("mousemove", closeIfOutside, true);
+      document.removeEventListener("mouseout", closeOnWindowLeave, true);
+      window.removeEventListener("blur", closeOnBlur);
+    };
+  }, []);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      const marker = markerRef.current;
+      const element = marker?.getElement();
+      if (marker?.isTooltipOpen() && element && !element.matches(":hover, :focus-within")) {
+        marker.closeTooltip();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  });
 
   return (
     <>
       {trail.length > 1 && (
         <Polyline
           positions={trail}
-          pathOptions={{ color, weight: 3, opacity: 0.75 }}
+          pathOptions={{ color: trailColor, weight: 3, opacity: 0.75 }}
         />
       )}
       <Marker
+        ref={markerRef}
         position={[position.latitude, position.longitude]}
         icon={vehicleIcon(vehicle, isPhoneViewer, mapZoom)}
         zIndexOffset={vehicleZIndexOffset(vehicle.vehicle_type)}
@@ -231,7 +267,7 @@ export function WaypointCrosshair({
   onDragEnd: () => void;
   onMove: (lat: number, lon: number) => void;
 }) {
-  const color = vehicle ? vehicleMarkerColor(vehicle) : "#0f172a";
+  const color = vehicle ? vehicleTrailColor(vehicle) : "#0f172a";
 
   // Safely fallback to the static waypoint coordinate if the YP or its position is missing
   const lat = waypoint.trackingYP
@@ -322,11 +358,11 @@ function vehicleIcon(vehicle: Vehicle, isPhoneViewer: boolean, zoom: number) {
       <div class="marker-wrap${isPhoneViewer ? " phone" : ""}" style="position: absolute; top: 0; left: 0; margin: 0; padding: 0; width: ${finalWidth}px; height: ${finalHeight}px;">
 
         <div class="vehicle-marker ${type}" title="${vehicle.vehicle_id}" style="position: absolute; top: 0; left: 0; margin: 0; padding: 0; width: 100%; height: 100%; --vehicle-color: ${color}; transform: rotate(${heading}deg); transform-origin: center center; display: flex; align-items: center; justify-content: center;">
-          ${vehicleGlyph(type)}
+          ${vehicleGlyph(type, vehicle.iconColor)}
         </div>
 
-        <div class="alt-label" style="position: absolute; bottom: -24px; left: 50%; transform: translateX(-50%); white-space: nowrap; margin: 0; padding: 0;">
-          ${altitude.toFixed(0)} m
+        ${type !== "usv" && type !== "ugv" || hasVideo || lowBattery ? `<div class="alt-label" style="position: absolute; bottom: -24px; left: 50%; transform: translateX(-50%); white-space: nowrap; margin: 0; padding: 0;">
+          ${type !== "usv" && type !== "ugv" ? `${altitude.toFixed(0)} m` : ""}
           ${
             hasVideo
               ? `<span class="video-stream-mark" title="Video stream available"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 10.5v3L21 17V7z"/><rect x="3" y="6" width="12" height="12" rx="2"/></svg></span>`
@@ -337,25 +373,25 @@ function vehicleIcon(vehicle: Vehicle, isPhoneViewer: boolean, zoom: number) {
               ? `<span class="low-battery-mark" title="Low battery"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h15v8H3z"/><path d="M20 10v4"/><path d="M6 11v2"/></svg></span>`
               : ""
           }
-        </div>
+        </div>` : ""}
       </div>
     `,
   });
 }
 
-function vehicleGlyph(type: VehicleType): string {
+function vehicleGlyph(type: VehicleType, color?: string): string {
   const baseUrl = import.meta.env.BASE_URL;
 
   const iconPaths: Record<string, string> = {
-    yp: `${baseUrl}logos/YP.png`,
-    uav: `${baseUrl}logos/MultiRotor.png`,
-    uavf: `${baseUrl}logos/fixedWing.png`,
-    usv: `${baseUrl}logos/USV_orange.png`,
-    ugv: `${baseUrl}logos/UGV.png`,
-    uuv: `${baseUrl}logos/UUV.png`,
+    yp: "YP",
+    uav: "MultiRotor",
+    uavf: "fixedWing",
+    usv: "USV",
+    ugv: "UGV",
+    uuv: "UUV",
   };
 
-  const src = iconPaths[type] ?? iconPaths.uav;
+  const src = `${baseUrl}logos/${iconPaths[type] ?? iconPaths.uav}${color ? `_${color}` : ""}.png`;
 
   return `<img src="${src}" alt="${type}" style="display: block; margin: 0; padding: 0; max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; pointer-events: none;" />`;
 }

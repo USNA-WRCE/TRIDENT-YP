@@ -16,6 +16,8 @@ import {
   useMapEvents,
 } from "react-leaflet";
 import type { Command, Vehicle } from "../types";
+import { vehicleTrailColor } from "../utils/vehicleStyle";
+import { usePersistentState } from "../hooks/usePersistentState";
 import {
   FitAllControl,
   FollowYpCenter,
@@ -106,10 +108,7 @@ function icon(index: number, selected: boolean): L.DivIcon {
   });
 }
 function vehicleColor(vehicle: Vehicle): string {
-  return (
-    (vehicle as Vehicle & { marker_color?: string }).marker_color ??
-    (vehicle.vehicle_type === "yp" ? "#64748b" : "#2563eb")
-  );
+  return vehicleTrailColor(vehicle);
 }
 
 function MapEvents({
@@ -230,8 +229,8 @@ export function MissionPlannerMode({
   const [waypoints, setWaypoints] = useState<MissionWaypoint[]>([]);
   const [vehicleId, setVehicleId] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [defaultAltitude, setDefaultAltitude] = useState(30);
-  const [forceGuided, setForceGuided] = useState(false);
+  const [defaultAltitude, setDefaultAltitude] = usePersistentState("planner-default-altitude", 30);
+  const [forceGuided, setForceGuided] = usePersistentState("planner-force-guided", false);
   const fileRef = useRef<HTMLInputElement>(null);
   const dragRef = useRef(false);
   const editing = waypoints.find((item) => item.id === editingId) ?? null;
@@ -570,7 +569,13 @@ export function MissionPlannerMode({
               <Polyline
                 key={id}
                 positions={points}
-                pathOptions={{ color: "#16a34a", weight: 3 }}
+                pathOptions={{
+                  color: (() => {
+                    const planVehicle = vehicles.find((vehicle) => vehicle.vehicle_id === id);
+                    return planVehicle ? vehicleColor(planVehicle) : "#16a34a";
+                  })(),
+                  weight: 3,
+                }}
               />
             ),
         )}

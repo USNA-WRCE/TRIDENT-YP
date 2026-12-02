@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Anchor, Brush, CircleDashed, Maximize2, PlaneTakeoff, Power, PowerOff, RotateCcw, Route, Video, X } from "lucide-react";
+import { Activity, Anchor, Brush, CircleDashed, Maximize2, PlaneTakeoff, Power, PowerOff, RotateCcw, Route, Video, X } from "lucide-react";
 
 import type { Vehicle, VehicleType } from "../types";
 import { calculateRelativePosition } from "../utils/geo";
+import { isSarBehavior } from "../utils/behavior";
 import styles from "./VehicleModal.module.css";
 
 type VehicleModalProps = {
   vehicle: Vehicle;
   shipVehicle?: Vehicle;
-  sarMissionActive?: boolean;
   canCommand?: boolean;
   landOnBoatReady?: boolean;
   onClose: () => void;
@@ -32,6 +32,14 @@ const VEHICLE_MODES: Record<VehicleType, string[]> = {
   uuv: ["MANUAL", "GUIDED", "AUTO", "RTL", "LOITER"],
   yp: [],
 };
+
+// ArduPlane fixed-wing vehicles use their own mode names; other "uavf" vehicles (PX4) use VEHICLE_MODES.
+const ARDUPLANE_MODES = ["MANUAL", "FBWA", "FBWB", "CRUISE", "LOITER", "CIRCLE", "GUIDED", "AUTO", "RTL", "TAKEOFF"];
+
+function modesForVehicle(vehicle: Vehicle): string[] {
+  if (vehicle.vehicle_type === "uavf" && vehicle.autopilot === "ardupilot") return ARDUPLANE_MODES;
+  return VEHICLE_MODES[vehicle.vehicle_type] ?? [];
+}
 
 // Only vehicles that fly need a takeoff control.
 const TAKEOFF_CAPABLE_TYPES: VehicleType[] = ["uav", "uavf"];
@@ -68,7 +76,6 @@ function isGpsFixStale(stamp: number | undefined): boolean {
 export function VehicleModal({
   vehicle,
   shipVehicle,
-  sarMissionActive = false,
   canCommand = true,
   landOnBoatReady = false,
   onClose,
@@ -84,6 +91,7 @@ export function VehicleModal({
   onTakeoff,
 }: VehicleModalProps) {
   const position = vehicle.position;
+  const sarMissionActive = isSarBehavior(vehicle.behavior);
   const [showColorPalette, setShowColorPalette] = useState(false);
   const [showModeSelector, setShowModeSelector] = useState(false);
   const [showTakeoffPanel, setShowTakeoffPanel] = useState(false);
@@ -125,6 +133,14 @@ export function VehicleModal({
   };
   const endDrag = (event: ReactPointerEvent<HTMLElement>) => { if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null; };
 
+  const handleOpenMCT = () => {
+    window.open(
+      `/openmct.html?vehicle=${encodeURIComponent(vehicle.vehicle_id)}`,
+      `openmct_${vehicle.vehicle_id}`,
+      "width=1024,height=768,resizable=yes,scrollbars=yes"
+    );
+  };
+
   return (
     <div ref={modalRef} className={styles.vehicleModal} style={{ position: "fixed", left: frame.x, top: frame.y, width: frame.width, margin: 0, zIndex: 5000, boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.5)", cursor: "default", maxHeight: "calc(100vh - 24px)", overflowY: "auto", overscrollBehavior: "contain" }} onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
       <div className={styles.modalHeader} style={{ cursor: "grab" }} onPointerDown={(event) => startDrag("move", event)} onPointerMove={moveDrag} onPointerUp={endDrag}>
@@ -133,7 +149,7 @@ export function VehicleModal({
         <button className="icon-button" title="Close" onPointerDown={(event) => event.stopPropagation()} onClick={onClose}><X size={20} /></button>
       </div>
       <div className={styles.metrics}>
-        <Metric label="Latitude" value={position?.latitude.toFixed(6) ?? "--"} /><Metric label="Longitude" value={position?.longitude.toFixed(6) ?? "--"} /><Metric label="Altitude" value={`${(position?.altitude ?? 0).toFixed(1)} m`} /><Metric label="Heading" value={`${(vehicle.heading ?? 0).toFixed(0)} deg`} /><Metric label="Battery" value={vehicle.battery?.percentage == null ? "--" : `${Math.round(vehicle.battery.percentage * 100)}%`} /><Metric label="SAR Mission" value={sarMissionActive ? "Running" : "Idle"} />
+        <Metric label="Latitude" value={position?.latitude.toFixed(6) ?? "--"} /><Metric label="Longitude" value={position?.longitude.toFixed(6) ?? "--"} /><Metric label="Altitude" value={`${(position?.altitude ?? 0).toFixed(1)} m`} /><Metric label="Heading" value={`${(vehicle.heading ?? 0).toFixed(0)} deg`} /><Metric label="Battery" value={vehicle.battery?.percentage == null ? "--" : `${Math.round(vehicle.battery.percentage * 100)}%`} /><Metric label="Behavior" value={vehicle.behavior ? vehicle.behavior.replace(/_/g, " ") : "--"} />
         {vehicle.gps_fix && (() => {
           const stale = isGpsFixStale(vehicle.gps_fix!.stamp);
           const tone = stale ? undefined : gpsFixQuality(vehicle.gps_fix!.fix_type);
@@ -169,9 +185,14 @@ export function VehicleModal({
         {canCommand && TAKEOFF_CAPABLE_TYPES.includes(vehicle.vehicle_type) && (
           <button className={styles.primary} onClick={() => setShowTakeoffPanel((value) => !value)}><PlaneTakeoff size={18} />Takeoff{showTakeoffPanel && <X size={14} aria-label="Close takeoff panel" />}</button>
         )}
-        {canCommand && VEHICLE_MODES[vehicle.vehicle_type]?.length > 0 && <button className={styles.secondary} onClick={() => setShowModeSelector((value) => !value)}>Settings{showModeSelector && <X size={14} aria-label="Close mode selector" />}</button>}
+        {canCommand && modesForVehicle(vehicle).length > 0 && <button className={styles.secondary} onClick={() => setShowModeSelector((value) => !value)}>Settings{showModeSelector && <X size={14} aria-label="Close mode selector" />}</button>}
         {canStreamVideo && <button className={styles.stream} onClick={onStreamVideo}><Video size={18} />Stream Video</button>}
         {canCommand && <button className={styles.primary} onClick={onWaypoint}><Route size={18} />Waypoint</button>}
+        
+        {/* OpenMCT Analysis Button */}
+        <button className={styles.secondary} onClick={handleOpenMCT} title="Open OpenMCT Analysis View">
+          <Activity size={18} />Analyze Data
+        </button>
       </div>
       {showColorPalette && <div className={styles.colorPanel}><div className={styles.colorSwatches}>{VEHICLE_COLOR_PALETTE.map((color) => <button key={color} className={`${styles.colorSwatch} ${draftColor === color ? styles.selected : ""}`} style={{ backgroundColor: color }} title={color} onClick={() => { setDraftColor(color); onColorSave(color); }} />)}</div></div>}
       {showTakeoffPanel && TAKEOFF_CAPABLE_TYPES.includes(vehicle.vehicle_type) && (
@@ -196,7 +217,7 @@ export function VehicleModal({
           </div>
         </div>
       )}
-      {showModeSelector && VEHICLE_MODES[vehicle.vehicle_type]?.length > 0 && <div className={styles.colorPanel}><div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>{VEHICLE_MODES[vehicle.vehicle_type].map((mode) => <button key={mode} className={styles.secondary} style={{ fontSize: "13px", padding: "6px 8px" }} onClick={() => { onSetMode(mode); setShowModeSelector(false); }}>{mode}</button>)}</div></div>}
+      {showModeSelector && modesForVehicle(vehicle).length > 0 && <div className={styles.colorPanel}><div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>{modesForVehicle(vehicle).map((mode) => <button key={mode} className={styles.secondary} style={{ fontSize: "13px", padding: "6px 8px" }} onClick={() => { onSetMode(mode); setShowModeSelector(false); }}>{mode}</button>)}</div></div>}
       <div style={{ position: "absolute", bottom: 0, right: 0, width: "24px", height: "24px", cursor: "nwse-resize", display: "flex", alignItems: "flex-end", justifyContent: "flex-end", padding: "4px" }} onPointerDown={(event) => startDrag("resize", event)} onPointerMove={moveDrag} onPointerUp={endDrag}><Maximize2 size={14} color="#64748b" style={{ transform: "rotate(90deg)" }} /></div>
     </div>
   );

@@ -11,6 +11,16 @@ from typing import Any
 
 import websockets
 
+from yp_common.telemetry import (
+    BEHAVIOR_IDLE,
+    BEHAVIOR_RETURN_TO_BOAT,
+    BEHAVIOR_SHIP_RELATIVE,
+    EVENT_MISSION_COMPLETE,
+    behavior_for_command,
+    build_event,
+    build_telemetry,
+)
+
 
 SERVER_WS_URL = os.getenv("SERVER_WS_URL", "ws://yp-server:8000/ws/vehicle")
 VEHICLE_TYPE = os.getenv("VEHICLE_TYPE", "uav").lower()
@@ -20,6 +30,7 @@ HOME_LON = float(os.getenv("HOME_LON", "-76.4819"))
 HOME_ALT = float(os.getenv("HOME_ALT", "45.0" if VEHICLE_TYPE == "uav" else "0.0"))
 SEND_HZ = float(os.getenv("SEND_HZ", "5"))
 SPAWN_JITTER_DEG = float(os.getenv("SPAWN_JITTER_DEG", "0.004"))
+SHIP_STATE_TIMEOUT_S = float(os.getenv("SHIP_STATE_TIMEOUT_S", "2.0"))
 TARGET_JITTER_DEG = float(os.getenv("TARGET_JITTER_DEG", "0.006"))
 
 SPEED_MPS = {"uav": 9.0, "usv": 2.8, "ugv": 2.0, "uuv": 1.3}.get(VEHICLE_TYPE, 5.0)
@@ -35,6 +46,7 @@ class VehicleSim:
         self.battery = random.uniform(0.72, 1.0)
         self.target = self.random_target()
         self.mode = "loiter"
+        self.behavior = BEHAVIOR_IDLE
         self.local_x = 0.0
         self.local_y = 0.0
         self.last_step = time.time()
@@ -42,6 +54,84 @@ class VehicleSim:
         self.mission_complete_pending = False
         self.rtb_follow_heading: float | None = None
         self.rtb_follow_speed_mps: float | None = None
+        self.ship_states: dict[str, dict[str, float]] = {}
+        self.ship_plan: dict[str, Any] | None = None
+
+    def update_ship_state(self, vehicle: dict[str, Any]) -> None:
+        position = vehicle.get("position") or {}
+        vehicle_id = vehicle.get("vehicle_id")
+        lat, lon = position.get("latitude"), position.get("longitude")
+        if not vehicle_id or lat is None or lon is None:
+            return
+        now = time.time()
+        previous = self.ship_states.get(vehicle_id)
+        vn = ve = 0.0
+        if previous:
+            dt = now - previous["stamp"]
+            if dt > 0.05:
+                vn = (float(lat) - previous["lat"]) * 111_320.0 / dt
+                ve = (float(lon) - previous["lon"]) * 111_320.0 * math.cos(math.radians(float(lat))) / dt
+            else:
+                vn, ve = previous["vn"], previous["ve"]
+        heading = vehicle.get("heading")
+        self.ship_states[vehicle_id] = {
+            "lat": float(lat),
+            "lon": float(lon),
+            "alt": float(position.get("altitude", 0.0)),
+            "heading": float(heading) % 360.0 if heading is not None else (previous or {}).get("heading", 0.0),
+            "vn": vn,
+            "ve": ve,
+            "stamp": now,
+        }
+
+    def start_ship_relative(self, command_body: dict[str, Any]) -> None:
+        ship_id = command_body.get("ship_vehicle_id")
+        waypoints = [wp for wp in command_body.get("local_waypoints") or [] if isinstance(wp, dict)]
+        if not ship_id or not waypoints:
+            return
+        loops = max(1, min(100, int(command_body.get("loop_count", 1))))
+        self.ship_plan = {
+            "ship_id": ship_id,
+            "waypoints": waypoints * loops,
+            "index": 0,
+            "arrival_radius_m": float(command_body.get("arrival_radius_m", 6.0)),
+            "hold_last": bool(command_body.get("hold_last_waypoint", False)),
+            "face_ship": bool(command_body.get("face_ship", False)),
+        }
+        self.mission_waypoints = []
+        self.mode = "ship_relative"
+        self.behavior = BEHAVIOR_SHIP_RELATIVE
+
+    def update_ship_relative(self) -> bool:
+        """Retarget the moving ship-relative waypoint; return False while ship data is stale."""
+        plan = self.ship_plan
+        ship = self.ship_states.get(plan["ship_id"]) if plan else None
+        if not plan or not ship or time.time() - ship["stamp"] > SHIP_STATE_TIMEOUT_S:
+            return False
+        waypoint = plan["waypoints"][plan["index"]]
+        local_x = float(waypoint.get("x", 0.0))
+        local_y = float(waypoint.get("y", 0.0))
+        bearing = (ship["heading"] + math.degrees(math.atan2(local_x, local_y))) % 360.0
+        lat, lon = destination_point(ship["lat"], ship["lon"], bearing, math.hypot(local_x, local_y))
+        self.target = {"latitude": lat, "longitude": lon, "altitude": ship["alt"] + float(waypoint.get("z", 0.0))}
+        ship_speed = math.hypot(ship["vn"], ship["ve"])
+        self.rtb_follow_speed_mps = ship_speed
+        self.rtb_follow_heading = math.degrees(math.atan2(ship["ve"], ship["vn"])) % 360.0 if ship_speed > 0.05 else ship["heading"]
+
+        if haversine_m(self.lat, self.lon, lat, lon) > plan["arrival_radius_m"]:
+            return True
+        is_last = plan["index"] >= len(plan["waypoints"]) - 1
+        if not is_last:
+            plan["index"] += 1
+        elif not plan["hold_last"]:
+            self.ship_plan = None
+            self.mode = "loiter"
+            self.behavior = BEHAVIOR_IDLE
+            self.rtb_follow_heading = None
+            self.rtb_follow_speed_mps = None
+            self.target = self.random_target()
+            return False
+        return True
 
     def random_target(self) -> dict[str, float]:
         return {
@@ -53,12 +143,19 @@ class VehicleSim:
     def handle_command(self, command: dict[str, Any]) -> None:
         command_body = command.get("command", command)
         command_type = command_body.get("type")
+        if command_type == "ship_relative_trajectory":
+            self.start_ship_relative(command_body)
+            return
+        if command_type != "rtcm_data":
+            self.ship_plan = None
         if command_type == "rtb":
             self.mode = "rtb"
+            self.behavior = BEHAVIOR_RETURN_TO_BOAT
             self.mission_waypoints = []
             self.target = {"latitude": HOME_LAT, "longitude": HOME_LON, "altitude": HOME_ALT}
         elif command_type == "rtb_follow":
             self.mode = "rtb_follow"
+            self.behavior = behavior_for_command(command_type) or self.behavior
             self.mission_waypoints = []
             target = command_body.get("target", {})
             self.target = {
@@ -70,6 +167,7 @@ class VehicleSim:
             self.rtb_follow_speed_mps = max(0.0, float(command_body.get("speed_mps", SPEED_MPS)))
         elif command_type == "land_on_boat_step":
             self.mode = "land_on_boat"
+            self.behavior = behavior_for_command(command_type) or self.behavior
             self.mission_waypoints = []
             target = command_body.get("target", {})
             self.target = {
@@ -83,6 +181,7 @@ class VehicleSim:
             self.rtb_follow_speed_mps = math.hypot(vn, ve)
         elif command_type == "waypoint":
             self.mode = "waypoint"
+            self.behavior = behavior_for_command(command_type, command_body.get("source")) or self.behavior
             self.mission_waypoints = []
             self.rtb_follow_heading = None
             self.rtb_follow_speed_mps = None
@@ -94,8 +193,14 @@ class VehicleSim:
             }
         elif command_type == "trajectory":
             self.mode = "trajectory"
+            self.behavior = BEHAVIOR_SHIP_RELATIVE
             self.rtb_follow_heading = None
             self.rtb_follow_speed_mps = None
+        elif command_type == "cancel_sar":
+            self.mission_waypoints = []
+            self.mode = "loiter"
+            self.behavior = BEHAVIOR_IDLE
+            self.target = self.random_target()
         elif command_type in ("search_grid", "mob"):
             self.rtb_follow_heading = None
             self.rtb_follow_speed_mps = None
@@ -107,6 +212,7 @@ class VehicleSim:
                     for wp in sim_wps
                 ]
                 self.mode = "sar_mission"
+                self.behavior = behavior_for_command(command_type) or self.behavior
                 self.target = self.mission_waypoints.pop(0)
         elif command_type == "mission_plan":
             self.rtb_follow_heading = None
@@ -131,6 +237,7 @@ class VehicleSim:
                 self.mission_complete_pending = False
                 self.mission_waypoints = parsed
                 self.mode = "mission_plan"
+                self.behavior = behavior_for_command(command_type) or self.behavior
                 self.target = self.mission_waypoints.pop(0)
 
     def step(self) -> None:
@@ -138,10 +245,16 @@ class VehicleSim:
         dt = min(0.5, max(0.001, now - self.last_step))
         self.last_step = now
 
+        if self.mode == "ship_relative" and not self.update_ship_relative():
+            return
+
         distance = haversine_m(self.lat, self.lon, self.target["latitude"], self.target["longitude"])
-        if distance < max(4.0, SPEED_MPS * dt * 2.0):
+        if self.mode == "ship_relative":
+            pass
+        elif distance < max(4.0, SPEED_MPS * dt * 2.0):
             if self.mode == "rtb":
                 self.mode = "hold"
+                self.behavior = BEHAVIOR_IDLE
             elif self.mode in ("rtb_follow", "land_on_boat"):
                 pass
             elif self.mode in ("sar_mission", "mission_plan"):
@@ -151,13 +264,19 @@ class VehicleSim:
                     if self.mode == "mission_plan":
                         self.mission_complete_pending = True
                     self.mode = "loiter"
+                    self.behavior = BEHAVIOR_IDLE
                     self.target = self.random_target()
             else:
                 self.target = self.random_target()
                 self.mode = "loiter"
+                self.behavior = BEHAVIOR_IDLE
             return
 
-        if self.mode in ("rtb_follow", "land_on_boat") and self.rtb_follow_heading is not None:
+        move_bearing: float | None = None
+        face_ship = None
+        if self.mode == "ship_relative" and self.ship_plan and self.ship_plan["face_ship"]:
+            face_ship = self.ship_states.get(self.ship_plan["ship_id"])
+        if self.mode in ("rtb_follow", "land_on_boat", "ship_relative") and self.rtb_follow_heading is not None:
             # Station keeping combines the YP velocity with a small position
             # correction. It never caps travel at the moving target, avoiding
             # the overshoot-and-correct oscillation caused by point chasing.
@@ -175,13 +294,26 @@ class VehicleSim:
             desired_speed = math.hypot(desired_north, desired_east)
             if desired_speed > 0.01:
                 desired_heading = math.degrees(math.atan2(desired_east, desired_north)) % 360.0
-                self.heading = smooth_angle(self.heading, desired_heading, min(1.0, dt * 2.5))
+                if face_ship is not None:
+                    # Yaw is independent of the direction of travel, as with the real bridges.
+                    move_bearing = desired_heading
+                    self.heading = smooth_angle(
+                        self.heading,
+                        bearing_deg(self.lat, self.lon, face_ship["lat"], face_ship["lon"]),
+                        min(1.0, dt * 2.5),
+                    )
+                else:
+                    self.heading = smooth_angle(self.heading, desired_heading, min(1.0, dt * 2.5))
+                    move_bearing = self.heading
             travel = min(desired_speed, SPEED_MPS * 1.5) * dt
         else:
             bearing = bearing_deg(self.lat, self.lon, self.target["latitude"], self.target["longitude"])
             self.heading = smooth_angle(self.heading, bearing, min(1.0, dt * 1.8))
+            move_bearing = self.heading
             travel = min(distance, SPEED_MPS * dt)
-        self.lat, self.lon = destination_point(self.lat, self.lon, self.heading, travel)
+        if move_bearing is None:
+            move_bearing = self.heading
+        self.lat, self.lon = destination_point(self.lat, self.lon, move_bearing, travel)
 
         desired_alt = self.target.get("altitude", HOME_ALT)
         self.alt += max(-1.0, min(1.0, desired_alt - self.alt)) * min(1.0, dt)
@@ -190,105 +322,30 @@ class VehicleSim:
         elif VEHICLE_TYPE == "uuv":
             self.alt = min(-1.0, self.alt)
 
-        self.local_x += math.sin(math.radians(self.heading)) * travel
-        self.local_y += math.cos(math.radians(self.heading)) * travel
+        self.local_x += math.sin(math.radians(move_bearing)) * travel
+        self.local_y += math.cos(math.radians(move_bearing)) * travel
         self.battery = max(0.0, self.battery - dt * 0.000035)
 
     def messages(self) -> list[dict[str, Any]]:
-        sec, nanosec, stamp_float = ros_stamp()
-        frame = f"{VEHICLE_ID}/base_link"
-        quat = yaw_to_quaternion(self.heading)
-        target_transform = {
-            "translation": {"x": self.local_x, "y": self.local_y, "z": self.alt},
-            "rotation": quat,
-        }
         messages = [
-            wrap("heartbeat", "yp_ground_station/msg/Heartbeat", stamp_float, {"mode": self.mode, "armed": True}),
-            wrap(
-                "navsatfix",
-                "sensor_msgs/msg/NavSatFix",
-                stamp_float,
-                {
-                    "header": {"stamp": {"sec": sec, "nanosec": nanosec}, "frame_id": "map"},
-                    "status": {"status": 0, "service": 1},
-                    "latitude": self.lat,
-                    "longitude": self.lon,
-                    "altitude": self.alt,
-                    "position_covariance": [0.0] * 9,
-                    "position_covariance_type": 0,
-                    "heading": self.heading,
-                },
-            ),
-            wrap(
-                "pose",
-                "geometry_msgs/msg/Pose",
-                stamp_float,
-                {
-                    "position": {"x": self.local_x, "y": self.local_y, "z": self.alt},
-                    "orientation": quat,
-                    "heading": self.heading,
-                },
-            ),
-            wrap(
-                "battery",
-                "sensor_msgs/msg/BatteryState",
-                stamp_float,
-                {
-                    "header": {"stamp": {"sec": sec, "nanosec": nanosec}, "frame_id": frame},
-                    "voltage": 22.2 * self.battery,
-                    "current": -4.0,
-                    "charge": float("nan"),
-                    "capacity": float("nan"),
-                    "design_capacity": float("nan"),
-                    "percentage": self.battery,
-                    "power_supply_status": 2,
-                    "power_supply_health": 1,
-                    "power_supply_technology": 3,
-                    "present": True,
-                    "cell_voltage": [],
-                    "cell_temperature": [],
-                    "location": "",
-                    "serial_number": VEHICLE_ID,
-                },
-            ),
-            wrap(
-                "trajectory",
-                "trajectory_msgs/msg/MultiDOFJointTrajectory",
-                stamp_float,
-                {
-                    "header": {"stamp": {"sec": sec, "nanosec": nanosec}, "frame_id": "map"},
-                    "joint_names": [frame],
-                    "points": [
-                        {
-                            "transforms": [target_transform],
-                            "velocities": [
-                                {
-                                    "linear": {"x": SPEED_MPS, "y": 0.0, "z": 0.0},
-                                    "angular": {"x": 0.0, "y": 0.0, "z": 0.0},
-                                }
-                            ],
-                            "accelerations": [],
-                            "time_from_start": {"sec": 2, "nanosec": 0},
-                        }
-                    ],
-                },
-            ),
+            build_telemetry(
+                VEHICLE_ID,
+                VEHICLE_TYPE,
+                latitude=self.lat,
+                longitude=self.lon,
+                altitude=self.alt,
+                heading=self.heading,
+                behavior=self.behavior,
+                mode=self.mode,
+                armed=True,
+                simulated=True,
+                battery={"percentage": self.battery, "voltage": 22.2 * self.battery, "current": -4.0},
+            )
         ]
         if self.mission_complete_pending:
             self.mission_complete_pending = False
-            messages.append(wrap("mission", "yp_ground_station/MissionComplete", stamp_float, {"status": "complete"}))
+            messages.append(build_event(VEHICLE_ID, VEHICLE_TYPE, EVENT_MISSION_COMPLETE))
         return messages
-
-
-def wrap(topic_suffix: str, msg_type: str, stamp: float, msg: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "vehicle_id": VEHICLE_ID,
-        "vehicle_type": VEHICLE_TYPE,
-        "topic": f"/vehicles/{VEHICLE_ID}/{topic_suffix}",
-        "type": msg_type,
-        "stamp": stamp,
-        "msg": scrub_nan(msg),
-    }
 
 
 async def main() -> None:
@@ -300,6 +357,7 @@ async def main() -> None:
                 print(f"{VEHICLE_ID} connected to {uri}")
                 sim.last_step = time.time()
                 receiver = asyncio.create_task(receive_commands(ws, sim))
+                ship_listener = asyncio.create_task(ship_state_listener(sim))
                 try:
                     while True:
                         sim.step()
@@ -308,9 +366,34 @@ async def main() -> None:
                         await asyncio.sleep(1.0 / SEND_HZ)
                 finally:
                     receiver.cancel()
+                    ship_listener.cancel()
         except Exception as exc:
             print(f"{VEHICLE_ID} reconnecting after error: {exc}")
             await asyncio.sleep(2.0)
+
+
+async def ship_state_listener(sim: VehicleSim) -> None:
+    """Track every vehicle's position via the server's read-only state feed, for ship-relative missions."""
+    base = SERVER_WS_URL.rstrip("/")
+    marker = "/ws/vehicle"
+    if marker not in base:
+        return
+    uri = f"{base.split(marker, 1)[0]}/ws/ship_state"
+    while True:
+        try:
+            async with websockets.connect(uri, ping_interval=10, ping_timeout=10, max_size=None) as ws:
+                async for raw in ws:
+                    message = json.loads(raw)
+                    if message.get("op") == "snapshot":
+                        for vehicle in message.get("vehicles", []):
+                            sim.update_ship_state(vehicle)
+                    elif message.get("op") == "vehicle_update":
+                        sim.update_ship_state(message.get("vehicle") or {})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"{VEHICLE_ID} ship-state listener error: {exc}")
+            await asyncio.sleep(1.0)
 
 
 async def receive_commands(ws: websockets.WebSocketClientProtocol, sim: VehicleSim) -> None:
@@ -319,17 +402,6 @@ async def receive_commands(ws: websockets.WebSocketClientProtocol, sim: VehicleS
             sim.handle_command(json.loads(raw))
         except Exception as exc:
             print(f"command parse failed: {exc}")
-
-
-def ros_stamp() -> tuple[int, int, float]:
-    stamp = time.time()
-    sec = int(stamp)
-    return sec, int((stamp - sec) * 1_000_000_000), stamp
-
-
-def yaw_to_quaternion(yaw_deg: float) -> dict[str, float]:
-    half = math.radians(yaw_deg) / 2.0
-    return {"x": 0.0, "y": 0.0, "z": math.sin(half), "w": math.cos(half)}
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -365,16 +437,6 @@ def destination_point(lat: float, lon: float, bearing: float, distance_m: float)
 def smooth_angle(current: float, target: float, amount: float) -> float:
     delta = (target - current + 540) % 360 - 180
     return (current + delta * amount) % 360
-
-
-def scrub_nan(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: scrub_nan(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [scrub_nan(v) for v in value]
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
 
 
 if __name__ == "__main__":

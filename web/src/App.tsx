@@ -1,5 +1,6 @@
 import L from "leaflet";
 import {
+  Activity,
   AlertTriangle,
   Camera,
   Cable,
@@ -14,29 +15,38 @@ import {
   Save,
   Settings,
   Ship,
+  Trash2,
   Wifi,
   WifiOff,
+  Volume2,
+  VolumeX,
   Map as MapIcon,
   LogOut,
   Users,
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { usePersistentState } from "./hooks/usePersistentState";
 import { MapContainer, Polyline, TileLayer, useMap, useMapEvents } from "react-leaflet";
 
-import { connectSITL, disconnectSITL, exportFlightLog, fetchSettings, fetchRtcmStatus, getCurrentUser, listAxisCameras, listSITLBridges, sendCommand, setYpRole, triggerMOB, updateSettings, logout as logoutUser, fetchDeconflictionSettings, updateDeconflictionSettings } from "./api";
+import { connectSITL, deleteInfluxData, disconnectSITL, exportFlightLog, fetchSettings, fetchRtcmStatus, getCurrentUser, listAxisCameras, listSITLBridges, sendCommand, setYpRole, triggerMOB, updateSettings, logout as logoutUser, fetchDeconflictionSettings, updateDeconflictionSettings } from "./api";
 import type { AxisCamera, CameraDetectionUpdate, CurrentUser, SITLBridge, RtcmStatus } from "./api";
 import type { Command, Position, RelativeWaypoint, Vehicle, VehicleType } from "./types";
 import Login from "./Login";
 const UserManagement = lazy(() => import("./UserManagement"));
 import { destinationPoint, localToGlobalWaypoint } from "./utils/geo";
 import { useTelemetrySocket } from "./hooks/useTelemetrySocket";
+import { useSpokenFeedback } from "./hooks/useSpokenFeedback";
 import { MessageDrawer, type StreamMessage } from "./components/MessageDrawer";
 import { SITLPanel } from "./components/SITLPanel";
 import { VehicleModal } from "./components/VehicleModal";
 import { VideoViewer } from "./components/VideoViewer";
 import { CameraPanel } from "./components/CameraPanel";
+import { VoiceControl } from "./components/VoiceControl";
+import { HistoryExplorer } from "./components/HistoryExplorer";
 import { FitAllControl, FollowYpCenter, SarPatternOverlay, VehicleLayer, WaypointCrosshair, YpRangeRings, type WaypointMarker } from "./components/map/VehicleLayers";
-import { vehicleMarkerColor } from "./utils/vehicleStyle";
+import { assignVehicleIconColors, vehicleMarkerColor, vehicleTrailColor } from "./utils/vehicleStyle";
+import { selectYpVehicle } from "./utils/ypVehicle";
+import { commandAckSpeech } from "./utils/voiceFeedback";
 import { WeatherRadarLayer, WindLayer } from "./components/map/OverlayLayers";
 import { createDemoVehicles, demoVehicleSnapshot, handleDemoCommand, stepDemoVehicle, updateDemoVehicleColor, type DemoMessagePayload, type DemoVehicle } from "./services/demo";
 import { isAgentAvailable, startAgentRelay } from "./services/relayAgent";
@@ -47,6 +57,8 @@ const WaypointPlanner = lazy(() => import("./components/WaypointPlanner").then((
 
 const USNA_CENTER: [number, number] = [38.9822, -76.4819];
 const MAX_MESSAGE_LOG = 700;
+// rtb/land_on_boat are excluded: they snap the crosshair to the YP themselves.
+const BEHAVIOR_COMMANDS_CLEARING_WAYPOINT = new Set(["trajectory", "search_grid", "ship_relative_trajectory", "mission_plan", "mob"]);
 const DEMO_MODE = import.meta.env.VITE_STATIC_DEMO === "true" || window.location.pathname.startsWith("/demo") || window.location.search.includes("demo=true");
 /** View-only mode: live data but commands blocked for real (non-sim) vehicles. */
 const VIEW_MODE = !DEMO_MODE && (window.location.pathname.startsWith("/view") || window.location.search.includes("view=true"));
@@ -72,6 +84,7 @@ const GPS_FIX_STALE_AFTER_S = 10;
 function isGpsFixStale(stamp: number | undefined): boolean {
   return stamp == null || Date.now() / 1000 - stamp > GPS_FIX_STALE_AFTER_S;
 }
+
 /** Renders elapsed time since a unix-seconds timestamp as a short human string. */
 function formatSecondsAgo(epochSeconds: number | null): string {
   if (epochSeconds == null) return "never";
@@ -137,27 +150,31 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [showSettings, setShowSettings] = useState(false);
   const [showFlightLogOptions, setShowFlightLogOptions] = useState(false);
   const [showMessages, setShowMessages] = useState(false);
-  const [messagePanelWidth, setMessagePanelWidth] = useState(500);
+  const [messagePanelWidth, setMessagePanelWidth] = usePersistentState("message-panel-width", 500);
   const [topicFilters, setTopicFilters] = useState<string[]>([]);
   const [messageLog, setMessageLog] = useState<StreamMessage[]>([]);
-  const [mapBase, setMapBase] = useState<MapBase>("satellite");
-  const [showWeatherRadar, setShowWeatherRadar] = useState(false);
-  const [showWindOverlay, setShowWindOverlay] = useState(false);
-  const [mapSource, setMapSource] = useState<MapSource>(DEMO_MODE ? "online" : "auto");
+  const [mapBase, setMapBase] = usePersistentState<MapBase>("map-base", "satellite", (v): v is MapBase => v === "satellite" || v === "street");
+  const [showWeatherRadar, setShowWeatherRadar] = usePersistentState("show-weather-radar", false);
+  const [showWindOverlay, setShowWindOverlay] = usePersistentState("show-wind-overlay", false);
+  const [mapSource, setMapSource] = usePersistentState<MapSource>("map-source", DEMO_MODE ? "online" : "auto", (v): v is MapSource => v === "auto" || v === "cache" || v === "online");
   const [mapMenuExpanded, setMapMenuExpanded] = useState(false);
   const [mapZoom, setMapZoom] = useState(17);
   const [mapCenter, setMapCenter] = useState<[number, number]>(USNA_CENTER);
   const [followYp, setFollowYp] = useState(true);
   const [showYpRangeRings, setShowYpRangeRings] = useState(true);
   const [messageRetentionMinutes, setMessageRetentionMinutes] = useState(10);
-  const [flightLogHours, setFlightLogHours] = useState(8);
+  const [flightLogHours, setFlightLogHours] = usePersistentState("flight-log-hours", 8);
   const [flightLogExporting, setFlightLogExporting] = useState(false);
   const [flightLogError, setFlightLogError] = useState<string | null>(null);
+  const [influxDeleteConfirmOpen, setInfluxDeleteConfirmOpen] = useState(false);
+  const [influxDeleteConfirmation, setInfluxDeleteConfirmation] = useState("");
+  const [influxDeletePending, setInfluxDeletePending] = useState(false);
+  const [influxDeleteStatus, setInfluxDeleteStatus] = useState("");
+  const [influxDeleteError, setInfluxDeleteError] = useState("");
   const [rtbUpdateHz, setRtbUpdateHz] = useState(2.0);
   const [rtbSternDistanceM, setRtbSternDistanceM] = useState(35);
   const [rtbAltitudeM, setRtbAltitudeM] = useState(30);
   const [rtbYpSafeDistanceM, setRtbYpSafeDistanceM] = useState(20);
-  const [landOnBoatHoverClearanceM, setLandOnBoatHoverClearanceM] = useState(0.5);
   const [landOnBoatDescentRateMs, setLandOnBoatDescentRateMs] = useState(0.5);
   const [landOnBoatPadOffsetM, setLandOnBoatPadOffsetM] = useState(-0.4);
   const [landOnBoatAlignmentRadiusM, setLandOnBoatAlignmentRadiusM] = useState(1.0);
@@ -165,6 +182,8 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [landOnBoatTouchdownDwellS, setLandOnBoatTouchdownDwellS] = useState(1.5);
   const [settingsLoaded, setSettingsLoaded] = useState(DEMO_MODE);
   const [mapActionMenu, setMapActionMenu] = useState<MapActionMenuState | null>(null);
+  const [voiceSelectedLocation, setVoiceSelectedLocation] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [voiceConfirmationMode, setVoiceConfirmationMode] = useState<"risky" | "all" | "none">("risky");
   const [streamVehicleId, setStreamVehicleId] = useState<string | null>(null);
   const [preferredWaypointVehicleId, setPreferredWaypointVehicleId] = useState<string | null>(null);
   const [waypointMarkers, setWaypointMarkers] = useState<Record<string, WaypointMarker>>({});
@@ -183,7 +202,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [rtkHostOrPort, setRtkHostOrPort] = useState("/dev/ttyACM0");
   const [rtkNetworkPort, setRtkNetworkPort] = useState(9000);
   const [rtkBaudrate, setRtkBaudrate] = useState(115200);
-  const [rtkRelayPort, setRtkRelayPort] = useState("/dev/ttyACM0");
+  const [rtkRelayPort, setRtkRelayPort] = usePersistentState("rtk-relay-port", "/dev/ttyACM0");
   const [rtkAgentAvailable, setRtkAgentAvailable] = useState(false);
   const [rtkRelayStarting, setRtkRelayStarting] = useState(false);
   const [rtkRelayError, setRtkRelayError] = useState<string | null>(null);
@@ -218,8 +237,11 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [sarPatterns, setSarPatterns] = useState<Record<string, { patternType: string; waypoints: [number, number][] }>>({});
   const [missionPlans, setMissionPlans] = useState<Record<string, [number, number][]>>({});
   const [shipRelativePlans, setShipRelativePlans] = useState<Record<string, { shipVehicleId: string; localWaypoints: RelativeWaypoint[] }>>({});
-  const [sarMissionActiveByVehicle, setSarMissionActiveByVehicle] = useState<Record<string, boolean>>({});
   const [rtbFollowState, setRtbFollowState] = useState<Record<string, boolean>>({});
+  const spokenFeedback = useSpokenFeedback();
+  const spokenFeedbackRef = useRef(spokenFeedback.speak);
+  const spokenConnectionStatesRef = useRef<Record<string, boolean>>({});
+  spokenFeedbackRef.current = spokenFeedback.speak;
   const followBeforeWaypointDragRef = useRef(false);
   const { connected: socketConnected, socketRef: wsRef } = useTelemetrySocket({
     enabled: !DEMO_MODE,
@@ -227,11 +249,13 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
     onPayload: (payload) => {
       if (payload.error && !payload.op) {
         console.warn("[YP] command rejected:", payload.error, payload.command_type ? `(${payload.command_type})` : "");
+        spokenFeedbackRef.current(`Command rejected. ${String(payload.error)}`);
       }
       if (payload.op === "snapshot") {
         const snapshotVehicles = payload.vehicles as Vehicle[];
-        setVehicles(Object.fromEntries(snapshotVehicles.map((vehicle) => [vehicle.vehicle_id, withLocalVehicleColor(vehicle, localVehicleColorsRef.current)])));
-        setMessageLog(snapshotMessages(snapshotVehicles).slice(0, MAX_MESSAGE_LOG));
+        spokenConnectionStatesRef.current = Object.fromEntries(snapshotVehicles.map((vehicle) => [vehicle.vehicle_id, vehicle.connected]));
+        setVehicles((current) => assignVehicleIconColors(snapshotVehicles.map((vehicle) => withLocalVehicleColor(vehicle, localVehicleColorsRef.current)), current));
+        setMessageLog([]);
         setWaypointMarkers(Object.fromEntries((payload.waypoints as WaypointMarker[] | undefined ?? []).map((waypoint) => [waypoint.vehicle_id, waypoint])));
         setSarPatterns(Object.fromEntries(Object.entries(payload.sar_patterns as Record<string, { pattern_type: string; waypoints: [number, number][] }> | undefined ?? {}).map(([vehicleId, pattern]) => [vehicleId, { patternType: pattern.pattern_type, waypoints: pattern.waypoints }])));
         setMissionPlans(payload.mission_plans as Record<string, [number, number][]> ?? {});
@@ -256,24 +280,47 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       }
       if (payload.op === "vehicle_update") {
         const incoming = withLocalVehicleColor(payload.vehicle as Vehicle, localVehicleColorsRef.current);
+        const previousConnected = spokenConnectionStatesRef.current[incoming.vehicle_id];
+        if (previousConnected !== undefined && previousConnected !== incoming.connected) {
+          spokenFeedbackRef.current(`Vehicle ${incoming.vehicle_id} ${incoming.connected ? "connected" : "disconnected"}.`);
+        } else if (previousConnected === undefined && incoming.connected) {
+          spokenFeedbackRef.current(`Vehicle ${incoming.vehicle_id} connected.`);
+        }
+        spokenConnectionStatesRef.current[incoming.vehicle_id] = incoming.connected;
+        const incomingMessage = payload.message as { type?: string; msg?: Record<string, unknown> } | undefined;
+        if (incomingMessage?.type?.includes("LandOnBoatTouchdown") && incomingMessage.msg?.landed) {
+          spokenFeedbackRef.current(`Vehicle ${incoming.vehicle_id} has landed on the YP vessel.`);
+        }
         setVehicles((current) => {
           const prev = current[incoming.vehicle_id];
           const prevHistory: Position[] = prev?.history ?? [];
-          const msgType: string = (payload.message as { type?: string } | undefined)?.type ?? "";
+          const telemetry = payload.message as { position?: unknown; stamp?: number } | undefined;
           const pos = incoming.position;
-          const stamp: number | undefined = (payload.message as { stamp?: number } | undefined)?.stamp;
-          const newHistory: Position[] = msgType.includes("NavSatFix") && pos
+          const stamp: number | undefined = telemetry?.stamp;
+          const newHistory: Position[] = telemetry?.position && pos
             ? [...prevHistory, { latitude: pos.latitude, longitude: pos.longitude, altitude: pos.altitude, stamp }].slice(-500)
             : prevHistory;
-          return { ...current, [incoming.vehicle_id]: { ...incoming, history: newHistory } };
+          return assignVehicleIconColors(Object.values({ ...current, [incoming.vehicle_id]: { ...incoming, history: newHistory } }), current);
         });
         if (payload.message) setMessageLog((current) => [streamMessageFromPayload(payload.message as Parameters<typeof streamMessageFromPayload>[0]), ...current].slice(0, MAX_MESSAGE_LOG));
       }
+      if (payload.op === "event") {
+        setMessageLog((current) => [streamMessageFromPayload(payload as TelemetryLikePayload), ...current].slice(0, MAX_MESSAGE_LOG));
+        const event = payload.event as string | undefined;
+        const vehicleId = payload.vehicle_id as string | undefined;
+        if (event === "land_on_boat_touchdown" && vehicleId) {
+          spokenFeedbackRef.current(`Vehicle ${vehicleId} has landed on the YP vessel.`);
+        } else if (event === "mission_complete" && vehicleId) {
+          spokenFeedbackRef.current(`Mission complete for vehicle ${vehicleId}.`);
+        }
+      }
       if (payload.op === "command_ack") {
         setMessageLog((current) => [streamMessageFromCommandAck(payload), ...current].slice(0, MAX_MESSAGE_LOG));
+        const acknowledgement = commandAckSpeech(payload);
+        if (acknowledgement) spokenFeedbackRef.current(acknowledgement);
         const ackVehicleId = payload.vehicle_id as string | undefined;
         const ackCommandType = (payload.command as { type?: string } | undefined)?.type;
-        if (ackVehicleId && ackCommandType) updateSarMissionState(ackVehicleId, ackCommandType);
+        if (ackVehicleId && ackCommandType) onCommandIssued(ackVehicleId, ackCommandType, false);
       }
       if (payload.op === "sitl_bridge_update") {
         const bridge = payload.bridge as SITLBridge;
@@ -289,12 +336,21 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       if (payload.op === "vehicle_removed") {
         const removedId = payload.vehicle_id as string;
         setVehicles((current) => { const next = { ...current }; delete next[removedId]; return next; });
-        setSarMissionActiveByVehicle((current) => { const next = { ...current }; delete next[removedId]; return next; });
         setSitlBridges((current) => { const next = { ...current }; delete next[removedId]; return next; });
         setRtbFollowState((current) => { const next = { ...current }; delete next[removedId]; return next; });
+        setWaypointMarkers((current) => { const next = { ...current }; delete next[removedId]; return next; });
       }
       if (payload.op === "sar_pattern") {
         setSarPatterns((current) => ({ ...current, [payload.vehicle_id as string]: { patternType: payload.pattern_type as string, waypoints: payload.waypoints as [number, number][] } }));
+      }
+      if (payload.op === "waypoint_cleared") {
+        const clearedId = payload.vehicle_id as string;
+        setWaypointMarkers((current) => {
+          if (!(clearedId in current)) return current;
+          const next = { ...current };
+          delete next[clearedId];
+          return next;
+        });
       }
       if (payload.op === "waypoint_overlay") {
         const waypoint = payload.waypoint as WaypointMarker;
@@ -318,12 +374,11 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       }
       if (payload.op === "vehicle_disconnected") {
         const disconnectedId = payload.vehicle_id as string;
+        if (spokenConnectionStatesRef.current[disconnectedId] !== false) {
+          spokenFeedbackRef.current(`Vehicle ${disconnectedId} disconnected.`);
+        }
+        spokenConnectionStatesRef.current[disconnectedId] = false;
         setVehicles((current) => {
-          const next = { ...current };
-          delete next[disconnectedId];
-          return next;
-        });
-        setSarMissionActiveByVehicle((current) => {
           const next = { ...current };
           delete next[disconnectedId];
           return next;
@@ -334,6 +389,11 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           return next;
         });
         setRtbFollowState((current) => {
+          const next = { ...current };
+          delete next[disconnectedId];
+          return next;
+        });
+        setWaypointMarkers((current) => {
           const next = { ...current };
           delete next[disconnectedId];
           return next;
@@ -385,18 +445,17 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const messagesButtonRef = useRef<HTMLButtonElement | null>(null);
   const mapMenuToggleRef = useRef<HTMLButtonElement | null>(null);
   
-  const [activeTab, setActiveTab] = useState<"map" | "mission" | "planner">("map");
+  const [activeTab, setActiveTab] = useState<"map" | "mission" | "planner" | "history">("map");
 
-  const updateSarMissionState = (vehicleId: string, commandType: string) => {
-    setSarMissionActiveByVehicle((current) => {
-      const next = { ...current };
-      if (commandType === "search_grid" || commandType === "mob") {
-        next[vehicleId] = true;
-      } else if (commandType === "cancel_sar" || commandType === "rtb" || commandType === "waypoint") {
-        next[vehicleId] = false;
-      }
-      return next;
-    });
+  const onCommandIssued = (vehicleId: string, commandType: string, clearWaypoint = true) => {
+    if (clearWaypoint && BEHAVIOR_COMMANDS_CLEARING_WAYPOINT.has(commandType)) {
+      setWaypointMarkers((current) => {
+        if (!(vehicleId in current)) return current;
+        const next = { ...current };
+        delete next[vehicleId];
+        return next;
+      });
+    }
   };
 
   useEffect(() => {
@@ -437,7 +496,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       lastStep = now;
       const messages = demoSimsRef.current.flatMap((vehicle) => stepDemoVehicle(vehicle, dt, now, demoSimsRef.current));
       const demoVehicles = demoSimsRef.current.map(demoVehicleSnapshot);
-      setVehicles(Object.fromEntries(demoVehicles.map((vehicle) => [vehicle.vehicle_id, vehicle])));
+      setVehicles((current) => assignVehicleIconColors(demoVehicles, current));
       setMessageLog((current) => [...messages.map(streamMessageFromPayload).reverse(), ...current].slice(0, MAX_MESSAGE_LOG));
     };
     tick();
@@ -469,9 +528,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         }
         if (typeof serverSettings.rtb_yp_safe_distance_m === "number") {
           setRtbYpSafeDistanceM(serverSettings.rtb_yp_safe_distance_m);
-        }
-        if (typeof serverSettings.land_on_boat_hover_clearance_m === "number") {
-          setLandOnBoatHoverClearanceM(serverSettings.land_on_boat_hover_clearance_m);
         }
         if (typeof serverSettings.land_on_boat_descent_rate_ms === "number") {
           setLandOnBoatDescentRateMs(serverSettings.land_on_boat_descent_rate_ms);
@@ -506,6 +562,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         }
         if (typeof serverSettings.mob_climb_speed_ms === "number") {
           setMobClimbSpeedMs(serverSettings.mob_climb_speed_ms);
+        }
+        if (serverSettings.voice_confirmation_mode === "all" || serverSettings.voice_confirmation_mode === "none" || serverSettings.voice_confirmation_mode === "risky") {
+          setVoiceConfirmationMode(serverSettings.voice_confirmation_mode);
         }
         if (typeof serverSettings.rtk_source_type === "string") {
           setRtkSourceType(serverSettings.rtk_source_type as any);
@@ -576,7 +635,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         rtb_stern_distance_m: rtbSternDistanceM,
         rtb_altitude_m: rtbAltitudeM,
         rtb_yp_safe_distance_m: rtbYpSafeDistanceM,
-        land_on_boat_hover_clearance_m: landOnBoatHoverClearanceM,
         land_on_boat_descent_rate_ms: landOnBoatDescentRateMs,
         land_on_boat_pad_offset_m: landOnBoatPadOffsetM,
         land_on_boat_alignment_radius_m: landOnBoatAlignmentRadiusM,
@@ -588,6 +646,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         mob_corridor_half_width_m: mobCorridorHalfWidthM,
         mob_takeoff_altitude_m: mobTakeoffAltitudeM,
         mob_climb_speed_ms: mobClimbSpeedMs,
+        voice_confirmation_mode: voiceConfirmationMode,
         yp_role_vehicle_id: ypRoleVehicleId,
         rtk_source_type: rtkSourceType,
         rtk_host_or_port: rtkHostOrPort,
@@ -596,7 +655,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       }).catch(() => undefined);
     }, 350);
     return () => window.clearTimeout(timeout);
-  }, [trailSeconds, showYpRangeRings, messageRetentionMinutes, rtbUpdateHz, rtbSternDistanceM, rtbAltitudeM, rtbYpSafeDistanceM, landOnBoatHoverClearanceM, landOnBoatDescentRateMs, landOnBoatPadOffsetM, landOnBoatAlignmentRadiusM, landOnBoatAutoDisarm, landOnBoatTouchdownDwellS, mobTrackSeconds, mobSwathM, mobAltM, mobCorridorHalfWidthM, mobTakeoffAltitudeM, mobClimbSpeedMs, ypRoleVehicleId, rtkSourceType, rtkHostOrPort, rtkNetworkPort, rtkBaudrate, settingsLoaded]);
+  }, [trailSeconds, showYpRangeRings, messageRetentionMinutes, rtbUpdateHz, rtbSternDistanceM, rtbAltitudeM, rtbYpSafeDistanceM, landOnBoatDescentRateMs, landOnBoatPadOffsetM, landOnBoatAlignmentRadiusM, landOnBoatAutoDisarm, landOnBoatTouchdownDwellS, mobTrackSeconds, mobSwathM, mobAltM, mobCorridorHalfWidthM, mobTakeoffAltitudeM, mobClimbSpeedMs, voiceConfirmationMode, ypRoleVehicleId, rtkSourceType, rtkHostOrPort, rtkNetworkPort, rtkBaudrate, settingsLoaded]);
 
   useEffect(() => {
     if (DEMO_MODE) return;
@@ -686,7 +745,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   }, [showSettings, showFlightLogOptions, showSITL, showMessages, mapMenuExpanded]);
 
   const vehicleList = useMemo(() => Object.values(vehicles).filter((vehicle) => vehicle.position), [vehicles]);
-  const yp = vehicleList.find((vehicle) => vehicle.vehicle_type === "yp");
+  const yp = selectYpVehicle(Object.values(vehicles), ypRoleVehicleId);
   const ypGpsLinked = Boolean(yp?.connected);
   const filteredMessages = useMemo(() => filterMessages(messageLog, topicFilters), [messageLog, topicFilters]);
   const renderedMapSource = DEMO_MODE ? "online" : mapSource;
@@ -696,7 +755,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
     if (VIEW_MODE && !isSimVehicle(vehicleId)) {
       return false;
     }
-    updateSarMissionState(vehicleId, body.type);
+    onCommandIssued(vehicleId, body.type);
     if (DEMO_MODE) {
       handleDemoCommand(demoSimsRef.current, vehicleId, body);
       return true;
@@ -740,8 +799,8 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         receivedAt: Date.now(),
         vehicle_id: vehicleId,
         vehicle_type: "uav",
-        topic: `/vehicles/${vehicleId}/commands`,
-        type: "yp_ground_station/MOBTriggered",
+        topic: `${vehicleId}/command`,
+        type: "mob_triggered",
         stamp: Date.now() / 1000,
         msg: result.ok
           ? { status: "dispatched", vehicle_id: vehicleId }
@@ -751,13 +810,17 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       setMessageLog((current) => [mobMessage, ...current].slice(0, MAX_MESSAGE_LOG));
 
       if (result.ok) {
-        updateSarMissionState(vehicleId, "mob");
+        onCommandIssued(vehicleId, "mob");
         setMobModalOpen(false);
       } else {
-        setMobError(result.error ?? "Dispatch failed");
+        const message = result.error ?? "Dispatch failed";
+        setMobError(message);
+        spokenFeedback.speak(`Man overboard search dispatch failed. ${message}`);
       }
     } catch (err) {
-      setMobError(err instanceof Error ? err.message : "Network error");
+      const message = err instanceof Error ? err.message : "Network error";
+      setMobError(message);
+      spokenFeedback.speak(`Man overboard search dispatch failed. ${message}`);
     }
     setMobSending(false);
   };
@@ -820,17 +883,40 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
     }
   };
 
+  const confirmDeleteInfluxData = async () => {
+    if (influxDeleteConfirmation !== "DELETE") return;
+    setInfluxDeletePending(true);
+    setInfluxDeleteError("");
+    setInfluxDeleteStatus("");
+    try {
+      await deleteInfluxData();
+      window.dispatchEvent(new Event("influxdb-data-deleted"));
+      setInfluxDeleteStatus("InfluxDB data deleted. New telemetry will continue to be recorded.");
+      setInfluxDeleteConfirmOpen(false);
+      setInfluxDeleteConfirmation("");
+    } catch (error) {
+      setInfluxDeleteError(error instanceof Error ? error.message : "InfluxDB data deletion failed.");
+    } finally {
+      setInfluxDeletePending(false);
+    }
+  };
+
   return (
     <div className="app" onClick={() => mapActionMenu && setMapActionMenu(null)}>
       
-      {activeTab === "map" ? (
+      {activeTab === "history" ? (
+        <HistoryExplorer />
+      ) : activeTab === "map" ? (
         <MapContainer center={mapCenter} zoom={mapZoom} minZoom={3} maxZoom={20} zoomControl className="map">
           <TileLayer key={`${mapBase}-${renderedMapSource}`} url={mapLayer.url} attribution={mapLayer.attribution} maxNativeZoom={mapLayer.maxNativeZoom} maxZoom={20} />
                     {showWeatherRadar && <WeatherRadarLayer />}
                     <WindLayer yp={yp} showVectors={showWindOverlay} onToggleVectors={() => setShowWindOverlay((value) => !value)} />
           <MapZoomTracker onZoom={setMapZoom} />
           <MapCommander
-            onMapAction={(lat, lon, point) => setMapActionMenu({ lat, lon, x: point.x, y: point.y })}
+            onMapAction={(lat, lon, point) => {
+              setMapActionMenu({ lat, lon, x: point.x, y: point.y });
+              setVoiceSelectedLocation({ latitude: lat, longitude: lon });
+            }}
           />
           <MapPanTracker onManualPan={() => setFollowYp(false)} onPan={setMapCenter} />
           <FollowYpCenter yp={yp} enabled={followYp} onCenterChange={setMapCenter} />
@@ -842,12 +928,12 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               vehicleId={vehicleId}
               patternType={pattern.patternType}
               waypoints={pattern.waypoints}
-              color={(vehicles[vehicleId] as Vehicle | undefined)?.marker_color ?? "#f97316"}
+              color={vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f97316"}
               onClear={() => command(vehicleId, { type: "clear_sar_pattern" })}
             />
           ))}
           {Object.entries(missionPlans).map(([vehicleId, waypoints]) => (
-            waypoints.length > 1 && <Polyline key={`mission-${vehicleId}`} positions={waypoints} pathOptions={{ color: "#2563eb", weight: 3, opacity: 0.9 }} />
+            waypoints.length > 1 && <Polyline key={`mission-${vehicleId}`} positions={waypoints} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#2563eb", weight: 3, opacity: 0.9 }} />
           ))}
           {Object.entries(shipRelativePlans).map(([vehicleId, plan]) => {
             const ship = vehicles[plan.shipVehicleId];
@@ -856,7 +942,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               const global = localToGlobalWaypoint(ship.position!.latitude, ship.position!.longitude, ship.heading!, ship.position!.altitude, waypoint.x, waypoint.y, waypoint.z);
               return [global.latitude, global.longitude];
             });
-            return positions.length > 1 && <Polyline key={`ship-relative-${vehicleId}`} positions={positions} pathOptions={{ color: "#f59e0b", weight: 3, opacity: 0.9 }} />;
+            return positions.length > 1 && <Polyline key={`ship-relative-${vehicleId}`} positions={positions} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f59e0b", weight: 3, opacity: 0.9 }} />;
           })}
           {Object.values(waypointMarkers)
             .filter((waypoint) => !VIEW_MODE || isSimVehicle(waypoint.vehicle_id))
@@ -957,7 +1043,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         />
       )}
 
-      {activeTab !== "planner" && (
+      {activeTab !== "planner" && activeTab !== "history" && (
         <MapMenu
           mapBase={mapBase}
           mapSource={mapSource}
@@ -1008,6 +1094,27 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           </div>
         </div>
         <div className="topbar-actions">
+          {!DEMO_MODE && currentUser.permissions.some((permission) => ["send_waypoint", "send_rtb", "search_grid", "arm_disarm"].includes(permission)) && (
+            <VoiceControl
+              canDispatch={socketConnected}
+              selectedLocation={voiceSelectedLocation}
+              onClearLocation={() => setVoiceSelectedLocation(null)}
+              onDispatch={(vehicleId, body) => socketConnected && command(vehicleId, body)}
+              onSpeak={spokenFeedback.speak}
+            />
+          )}
+          {!DEMO_MODE && (
+            <button
+              data-spoken-feedback-toggle
+              className={spokenFeedback.enabled ? "icon-button active" : "icon-button"}
+              type="button"
+              aria-label={spokenFeedback.enabled ? "Spoken feedback enabled" : "Enable spoken feedback"}
+              title={spokenFeedback.enabled ? "Spoken feedback enabled" : "Enable spoken feedback"}
+              onClick={() => void spokenFeedback.toggleEnabled()}
+            >
+              {spokenFeedback.enabled ? <Volume2 size={19} /> : <VolumeX size={19} />}
+            </button>
+          )}
           {currentUser?.permissions.includes("manage_settings") && !VIEW_MODE && (
             <div className="flight-log-control">
               <button
@@ -1070,6 +1177,16 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             >
             <Crosshair size={19} />
           </button>
+          {!DEMO_MODE && (
+            <button
+              className={activeTab === "history" ? "icon-button active" : "icon-button"}
+              title="Historical Telemetry"
+              aria-label="Historical Telemetry"
+              onClick={() => { setActiveTab("history"); setShowSettings(false); setShowSITL(false); setShowCameras(false); setShowFlightLogOptions(false); setSelected(null); }}
+            >
+              <Activity size={19} />
+            </button>
+          )}
           {!VIEW_MODE && !DEMO_MODE && (
             <button
               ref={sitlButtonRef}
@@ -1114,6 +1231,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           </button>}
         </div>
         {flightLogError && <div className="flight-log-error" role="alert">{flightLogError}</div>}
+        {spokenFeedback.error && <div className="flight-log-error" role="alert">{spokenFeedback.error}</div>}
       </div>
 
       {showSITL && !DEMO_MODE && (
@@ -1123,9 +1241,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             onConnect={(url, vehicleId) =>
               connectSITL(url, vehicleId || undefined)
                 .then((result) => {
-                  if (!result.ok) return;
+                  if (!result.ok) spokenFeedback.speak(`Vehicle connection failed. ${result.error ?? "Check the connection details."}`);
                 })
-                .catch(() => undefined)
+                .catch((error: unknown) => spokenFeedback.speak(`Vehicle connection failed. ${error instanceof Error ? error.message : "Network error."}`))
             }
             onDisconnect={(vehicleId) =>
               disconnectSITL(vehicleId)
@@ -1136,7 +1254,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                     return next;
                   })
                 )
-                .catch(() => undefined)
+                .catch((error: unknown) => spokenFeedback.speak(`Vehicle disconnect failed. ${error instanceof Error ? error.message : "Network error."}`))
             }
           />
         </div>
@@ -1212,6 +1330,66 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                 disabled={DEMO_MODE}
                 onChange={(event) => setMessageRetentionMinutes(Number(event.target.value))}
               />
+              {currentUser.permissions.includes("manage_settings") && (
+                <label>
+                  Voice command confirmation
+                  <select
+                    value={voiceConfirmationMode}
+                    disabled={DEMO_MODE}
+                    onChange={(event) => setVoiceConfirmationMode(event.target.value as "risky" | "all" | "none")}
+                  >
+                    <option value="risky">Confirm risky actions</option>
+                    <option value="all">Confirm every command</option>
+                    <option value="none">Dispatch without confirmation</option>
+                  </select>
+                </label>
+              )}
+              {currentUser.permissions.includes("manage_users") && (
+                <section className="settings-danger-zone" aria-labelledby="influx-delete-title">
+                  <div className="settings-danger-heading">
+                    <Trash2 size={16} />
+                    <strong id="influx-delete-title">Delete InfluxDB data</strong>
+                  </div>
+                  <p>All vehicle telemetry records in the configured InfluxDB bucket will be permanently deleted. The bucket stays in place and new telemetry will continue to be recorded.</p>
+                  {!influxDeleteConfirmOpen ? (
+                    <button
+                      className="settings-danger-btn"
+                      type="button"
+                      onClick={() => { setInfluxDeleteStatus(""); setInfluxDeleteError(""); setInfluxDeleteConfirmation(""); setInfluxDeleteConfirmOpen(true); }}
+                    >
+                      <Trash2 size={15} /> Delete all InfluxDB data
+                    </button>
+                  ) : (
+                    <div className="settings-danger-confirm">
+                      <label htmlFor="influx-delete-confirmation">Type DELETE to confirm</label>
+                      <input
+                        id="influx-delete-confirmation"
+                        autoComplete="off"
+                        value={influxDeleteConfirmation}
+                        onChange={(event) => setInfluxDeleteConfirmation(event.target.value)}
+                        disabled={influxDeletePending}
+                      />
+                      <div className="settings-danger-actions">
+                        <button
+                          type="button"
+                          onClick={() => { setInfluxDeleteConfirmOpen(false); setInfluxDeleteConfirmation(""); }}
+                          disabled={influxDeletePending}
+                        >Cancel</button>
+                        <button
+                          className="settings-danger-btn"
+                          type="button"
+                          onClick={() => void confirmDeleteInfluxData()}
+                          disabled={influxDeletePending || influxDeleteConfirmation !== "DELETE"}
+                        >
+                          <Trash2 size={15} /> {influxDeletePending ? "Deleting..." : "Delete permanently"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {influxDeleteStatus && <p className="settings-danger-status" role="status">{influxDeleteStatus}</p>}
+                  {influxDeleteError && <p className="settings-danger-error" role="alert">{influxDeleteError}</p>}
+                </section>
+              )}
             </>
           )}
           {settingsTab === "rtk" && (
@@ -1440,12 +1618,12 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                 onChange={(e) => {
                   const newId = e.target.value || null;
                   setYpRoleVehicleId(newId);
-                  setYpRole(newId).catch(() => undefined);
+                  setYpRole(newId).catch((error: unknown) => spokenFeedback.speak(`YP role update failed. ${error instanceof Error ? error.message : "Network error."}`));
                 }}
               >
                 <option value="">- dedicated yp_gps service -</option>
                 {Object.values(vehicles)
-                  .filter((v) => v.connected && (v.vehicle_type !== "yp" || v.vehicle_id === ypRoleVehicleId))
+                  .filter((v) => v.connected)
                   .map((v) => (
                     <option key={v.vehicle_id} value={v.vehicle_id}>
                       {v.vehicle_id} ({v.vehicle_type})
@@ -1480,11 +1658,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                 <span>{rtbYpSafeDistanceM} m</span>
               </label>
               <input min={5} max={100} step={5} type="range" value={rtbYpSafeDistanceM} disabled={DEMO_MODE} onChange={(event) => setRtbYpSafeDistanceM(Number(event.target.value))} />
-              <label>
-                Landing hover clearance
-                <span>{landOnBoatHoverClearanceM.toFixed(1)} m</span>
-              </label>
-              <input min={0.1} max={5} step={0.1} type="range" value={landOnBoatHoverClearanceM} disabled={DEMO_MODE} onChange={(event) => setLandOnBoatHoverClearanceM(Number(event.target.value))} />
               <label>
                 Landing descent rate
                 <span>{landOnBoatDescentRateMs.toFixed(1)} m/s</span>
@@ -1580,7 +1753,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           // Lookup the live vehicle data, fallback to the snapshot if it briefly disconnects
           vehicle={vehicles[selected.vehicle_id] || selected}
           shipVehicle={yp}
-          sarMissionActive={Boolean(sarMissionActiveByVehicle[selected.vehicle_id])}
           canCommand={!VIEW_MODE || isSimVehicle(selected.vehicle_id)}
           landOnBoatReady={Boolean(rtbFollowState[selected.vehicle_id])}
           onClose={() => setSelected(null)}
@@ -1762,41 +1934,28 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   );
 }
 
-function streamMessageFromPayload(payload: DemoMessagePayload | {
+type TelemetryLikePayload = Record<string, unknown> & {
   vehicle_id?: string;
   vehicle_type?: VehicleType;
-  topic?: string;
-  type?: string;
   stamp?: number;
-  msg?: Record<string, unknown>;
-}): StreamMessage {
-  const receivedAt = Date.now();
-  return {
-    id: `${payload.topic ?? "message"}-${payload.stamp ?? receivedAt}-${receivedAt}`,
-    receivedAt,
-    vehicle_id: payload.vehicle_id ?? topicParts(payload.topic ?? "")[1] ?? "unknown",
-    vehicle_type: payload.vehicle_type ?? "uav",
-    topic: payload.topic ?? "/unknown",
-    type: payload.type ?? "unknown",
-    stamp: payload.stamp ?? receivedAt / 1000,
-    msg: payload.msg ?? {},
-  };
-}
+  op?: string;
+};
 
-function snapshotMessages(vehicles: Vehicle[]): StreamMessage[] {
+function streamMessageFromPayload(payload: TelemetryLikePayload | DemoMessagePayload): StreamMessage {
   const receivedAt = Date.now();
-  return vehicles.flatMap((vehicle) =>
-    Object.entries(vehicle.messages ?? {}).map(([topic, message]) => ({
-      id: `${topic}-${message.stamp}-snapshot-${receivedAt}`,
-      receivedAt,
-      vehicle_id: vehicle.vehicle_id,
-      vehicle_type: vehicle.vehicle_type,
-      topic,
-      type: message.type,
-      stamp: message.stamp,
-      msg: message.msg,
-    })),
-  ).sort((a, b) => b.stamp - a.stamp);
+  const { op, vehicle_id, vehicle_type, stamp, ...msg } = payload as TelemetryLikePayload;
+  const kind = op ?? "telemetry";
+  const vehicleId = vehicle_id ?? "unknown";
+  return {
+    id: `${vehicleId}/${kind}-${stamp ?? receivedAt}-${receivedAt}`,
+    receivedAt,
+    vehicle_id: vehicleId,
+    vehicle_type: vehicle_type ?? "uav",
+    topic: `${vehicleId}/${kind}`,
+    type: kind,
+    stamp: stamp ?? receivedAt / 1000,
+    msg,
+  };
 }
 
 function streamMessageFromCommandAck(payload: {
@@ -1809,12 +1968,12 @@ function streamMessageFromCommandAck(payload: {
   const receivedAt = Date.now();
   const vehicleId = payload.vehicle_id ?? "unknown";
   return {
-    id: `/vehicles/${vehicleId}/commands-${payload.stamp ?? receivedAt}-${receivedAt}`,
+    id: `${vehicleId}/command-${payload.stamp ?? receivedAt}-${receivedAt}`,
     receivedAt,
     vehicle_id: vehicleId,
     vehicle_type: "uav",
-    topic: `/vehicles/${vehicleId}/commands`,
-    type: "yp_ground_station/CommandAck",
+    topic: `${vehicleId}/command`,
+    type: "command_ack",
     stamp: payload.stamp ?? receivedAt / 1000,
     msg: {
       delivered: payload.delivered,

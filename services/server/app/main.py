@@ -12,6 +12,7 @@ import queue as _stdlib_queue
 import re
 import threading
 import time
+import uuid
 import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -27,12 +28,13 @@ try:
 except ImportError:  # pragma: no cover
     _sar_missions = None  # type: ignore[assignment]
 
-from fastapi import Body, FastAPI, Header, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, Cookie, FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
 
+from app.api_commands import COMMAND_PERMISSIONS, CommandValidationError, normalize_api_command
 from app.auth import init_database, get_current_user, require_permission
 from app.auth_routes import router as auth_router
 from app.axis_cameras import cameras as axis_camera_registry, coordinate_tracking, is_coordinated_tracking, is_tracking, router as axis_camera_router, set_broadcast_callback as set_axis_camera_broadcast, track_from_detections, load_persisted_settings as load_axis_camera_settings
@@ -47,10 +49,34 @@ from app.yolo_models import (
 from app.settings import get_deconfliction_settings, update_deconfliction_settings
 from app.settings import APPLICATION_SETTING_DEFAULTS, get_application_settings, update_application_settings
 from app.tiles import router as tile_router, TILE_MAX_CACHE_AGE_SECONDS
+from app.voice_commands import VoiceCommandError, parse_voice_command
+from app.voice_recognition import (
+    MAX_AUDIO_BYTES,
+    VoiceRecognitionError,
+    VoiceRecognitionUnavailable,
+    transcribe_audio,
+)
+from app.voice_synthesis import (
+    MAX_SPEECH_CHARACTERS,
+    VoiceSynthesisError,
+    VoiceSynthesisUnavailable,
+    synthesize_speech,
+)
 
 # Import deconfliction module
 from app.deconfliction import DeconflictionEngine, MISSION_PRIORITY, DEFAULT_DECONFLICT_RADIUS_M
+from yp_common import direct_control as _direct_control
 from yp_common.geometry import bearing_degrees as _bearing_degrees
+from yp_common.landing import LandStepController
+from yp_common.telemetry import (
+    BEHAVIOR_IDLE,
+    EVENT_LAND_ON_BOAT_TOUCHDOWN,
+    GPS_FIX_LABELS as GPS_FIX_TYPE_LABELS,
+    behavior_for_command as _behavior_for_command,
+    build_event,
+    build_telemetry,
+    gps_block_from_mavlink,
+)
 
 
 INFLUX_URL = os.getenv("INFLUX_URL", "http://influxdb:8086")
@@ -58,6 +84,7 @@ INFLUX_ORG = os.getenv("INFLUX_ORG", "yp")
 INFLUX_BUCKET = os.getenv("INFLUX_BUCKET", "telemetry")
 INFLUX_TOKEN = os.getenv("INFLUX_TOKEN", "yp-dev-token")
 VEHICLE_TTL_SECONDS = float(os.getenv("VEHICLE_TTL_SECONDS", "30"))
+MAX_VEHICLE_CLOCK_SKEW_S = float(os.getenv("MAX_VEHICLE_CLOCK_SKEW_S", "30"))
 HISTORY_MAX_POINTS = int(os.getenv("HISTORY_MAX_POINTS", "5000"))
 MESSAGE_RETENTION_SECONDS = float(os.getenv("MESSAGE_RETENTION_SECONDS", str(10 * 60)))
 MESSAGE_CLEANUP_INTERVAL_SECONDS = float(os.getenv("MESSAGE_CLEANUP_INTERVAL_SECONDS", str(10 * 60)))
@@ -77,12 +104,18 @@ SAR_ALTITUDE_M = float(os.getenv("SAR_ALTITUDE_M", "30.0"))
 SAR_MOB_TRACK_SECONDS = float(os.getenv("SAR_MOB_TRACK_SECONDS", "120.0"))
 SAR_TAKEOFF_ALT_M = float(os.getenv("SAR_TAKEOFF_ALT_M", "30.0"))
 SAR_CLIMB_SPEED_MS = float(os.getenv("SAR_CLIMB_SPEED_MS", "8.0"))
-LAND_ON_BOAT_HOVER_CLEARANCE_M = float(os.getenv("LAND_ON_BOAT_HOVER_CLEARANCE_M", "0.5"))
 LAND_ON_BOAT_DESCENT_RATE_MS = float(os.getenv("LAND_ON_BOAT_DESCENT_RATE_MS", "0.5"))
 LAND_ON_BOAT_PAD_OFFSET_M = float(os.getenv("LAND_ON_BOAT_PAD_OFFSET_M", "-0.4"))
 LAND_ON_BOAT_ALIGNMENT_RADIUS_M = float(os.getenv("LAND_ON_BOAT_ALIGNMENT_RADIUS_M", "1.0"))
 LAND_ON_BOAT_AUTO_DISARM = os.getenv("LAND_ON_BOAT_AUTO_DISARM", "true").lower() not in ("0", "false", "no")
 LAND_ON_BOAT_TOUCHDOWN_DWELL_S = float(os.getenv("LAND_ON_BOAT_TOUCHDOWN_DWELL_S", "1.5"))
+LAND_ON_BOAT_MIN_DESCENT_RATE_MS = float(os.getenv("LAND_ON_BOAT_MIN_DESCENT_RATE_MS", "0.1"))
+LAND_ON_BOAT_MAX_DATA_AGE_S = float(os.getenv("LAND_ON_BOAT_MAX_DATA_AGE_S", "2.0"))
+LAND_ON_BOAT_YP_VEL_WINDOW_S = float(os.getenv("LAND_ON_BOAT_YP_VEL_WINDOW_S", "2.0"))
+LAND_ON_BOAT_YP_VEL_ALPHA = float(os.getenv("LAND_ON_BOAT_YP_VEL_ALPHA", "0.2"))
+LAND_ON_BOAT_YP_MIN_SPEED_MS = float(os.getenv("LAND_ON_BOAT_YP_MIN_SPEED_MS", "0.3"))
+LAND_ON_BOAT_BACKUP_MAX_ALT_M = float(os.getenv("LAND_ON_BOAT_BACKUP_MAX_ALT_M", "2.0"))
+LAND_ON_BOAT_STALL_TIMEOUT_S = float(os.getenv("LAND_ON_BOAT_STALL_TIMEOUT_S", "3.0"))
 RTB_STERN_DISTANCE_M = float(os.getenv("RTB_STERN_DISTANCE_M", "20.0"))
 RTB_UPDATE_HZ = float(os.getenv("RTB_UPDATE_HZ", "2.0"))
 RTB_ALTITUDE_M = float(os.getenv("RTB_ALTITUDE_M", "30.0"))
@@ -104,7 +137,6 @@ rtcm_status: dict[str, Any] = {
     "bytes_total": 0,
     "error": None,
 }
-_last_gps_fix_log_at: dict[str, float] = {}
 
 
 app = FastAPI(title="YP Ground Station", version="0.1.0")
@@ -144,6 +176,8 @@ vehicles: dict[str, dict[str, Any]] = {}
 video_streams: dict[str, dict[str, Any]] = {}
 vehicle_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
 ui_connections: set[WebSocket] = set()
+# Programmatic-API streams: websocket -> vehicle-id filter (None = all vehicles).
+api_connections: dict[WebSocket, Optional[set[str]]] = {}
 ros_connections: dict[WebSocket, set[str]] = defaultdict(set)
 state_lock = asyncio.Lock()
 
@@ -160,21 +194,52 @@ shared_ship_relative_plans: dict[str, dict[str, Any]] = {}
 # SITL MAVLink bridge state
 sitl_bridges: dict[str, asyncio.Task[None]] = {}  # vehicle_id -> running asyncio task
 sitl_bridge_info: dict[str, dict[str, Any]] = {}  # vehicle_id -> status/metadata
+_simulated_vehicle_ids: set[str] = set()  # ids of vehicles that self-identify as websocket simulators
 _rtb_follow_tasks: dict[str, asyncio.Task[None]] = {} # vehicle_id -> placeholder for running return to boat (RTB) and follow boat task
 _rtb_follow_state: dict[str, bool] = {} # vehicle_id -> True once RTB-follow is issuing velocity-based station-keeping (not still maneuvering into position)
 _land_on_boat_tasks: dict[str, asyncio.Task[None]] = {} # vehicle_id -> placeholder for running land on boat task
 _sitl_follow_guided_requests: dict[str, float] = {} # vehicle_id -> timestamp of last follow-guided request (to avoid spamming the vehicle with repeated requests)
 _sitl_guided_forced: dict[str, bool] = {} # vehicle_id -> True once GUIDED has been forced for the current streaming streak
 _sitl_landed_state: dict[str, int] = {} # vehicle_id -> last EXTENDED_SYS_STATE.landed_state seen (real ground-contact detection)
-_sitl_land_touchdown_since: dict[str, float] = {} # vehicle_id -> monotonic time landed_state first read ON_GROUND for the current attempt
-_sitl_land_touchdown_sent: dict[str, bool] = {} # vehicle_id -> True once auto-disarm has fired for the current attempt
+_sitl_land_controllers: dict[str, LandStepController] = {} # vehicle_id -> velocity-only landing controller (touchdown state)
+_sitl_vehicle_pos: dict[str, tuple[float, float, float, float]] = {} # vehicle_id -> (lat, lon, home-relative alt, wall time) from GLOBAL_POSITION_INT
 _sitl_nav_lock = threading.Lock()
 _sitl_nav_states: dict[str, dict[str, float]] = {}
+_sitl_behavior: dict[str, str] = {} # vehicle_id -> behavior reported for server-hosted SITL bridges (hardware bridges report their own)
+_sitl_behavior_versions: dict[str, int] = {}
+_sitl_behavior_lock = threading.Lock()
+
+
+def _set_sitl_behavior(vehicle_id: str, behavior: str) -> None:
+    with _sitl_behavior_lock:
+        _sitl_behavior[vehicle_id] = behavior
+        _sitl_behavior_versions[vehicle_id] = _sitl_behavior_versions.get(vehicle_id, 0) + 1
+
+
+WAYPOINT_CLEARING_COMMANDS = frozenset({"trajectory", "search_grid", "ship_relative_trajectory", "mission_plan", "mob"})
+
+
+def _sitl_behavior_snapshot(vehicle_id: str) -> tuple[str, int]:
+    with _sitl_behavior_lock:
+        return (
+            _sitl_behavior.get(vehicle_id, BEHAVIOR_IDLE),
+            _sitl_behavior_versions.get(vehicle_id, 0),
+        )
+
+
+def _finish_sitl_behavior(vehicle_id: str, behavior: str, version: int) -> None:
+    with _sitl_behavior_lock:
+        if (
+            _sitl_behavior.get(vehicle_id, BEHAVIOR_IDLE) == behavior
+            and _sitl_behavior_versions.get(vehicle_id, 0) == version
+        ):
+            _sitl_behavior[vehicle_id] = BEHAVIOR_IDLE
+            _sitl_behavior_versions[vehicle_id] = version + 1
 
 # MAVLink MAV_TYPE -> (vehicle_type, human-readable frame name)
 _MAV_TYPE_MAP: dict[int, tuple[str, str]] = {
     0: ("uav", "Generic"),
-    1: ("uav", "Fixed Wing"),
+    1: ("uavf", "Fixed Wing"),
     2: ("uav", "Quadrotor"),
     3: ("uav", "Coaxial Helicopter"),
     4: ("uav", "Helicopter"),
@@ -754,6 +819,7 @@ async def _run_mavlink_bridge(
             last_pos_time = 0.0
             last_gps_fix_time = 0.0
             active_ship_relative: Optional[dict[str, Any]] = None
+            last_rx = time.time()
 
             while not _stop.is_set():
                 # Forward any outbound commands queued by the asyncio side
@@ -789,7 +855,8 @@ async def _run_mavlink_bridge(
                                 print(f"[SITL][SHIP-REL] Invalid ship-relative command for {vehicle_id}")
                             continue
 
-                        active_ship_relative = None
+                        if _sitl_command_cancels_ship_relative(command_type):
+                            active_ship_relative = None
                         touched_down = _handle_sitl_command(m, command_payload)
                         if touched_down:
                             try:
@@ -802,6 +869,7 @@ async def _run_mavlink_bridge(
                 # Pause telemetry reads while a SAR mission holds the connection
                 # (mission executor calls recv_match for ACKs — must not race)
                 if _sar_active.is_set():
+                    last_rx = time.time()
                     time.sleep(0.05)
                     continue
 
@@ -815,8 +883,13 @@ async def _run_mavlink_bridge(
                     timeout=0.1,
                 )
                 if msg is None:
+                    # On a closed socket recv returns instantly, so throttle and detect link loss.
+                    time.sleep(0.1)
+                    if time.time() - last_rx > 5.0:
+                        _link_lost.set()
+                        return
                     continue
-
+                last_rx = time.time()
                 msg_type = msg.get_type()
                 now = time.time()
 
@@ -826,6 +899,7 @@ async def _run_mavlink_bridge(
 
                 # Rate-limit position messages to avoid overwhelming the UI
                 if msg_type == "GLOBAL_POSITION_INT":
+                    _sitl_vehicle_pos[vehicle_id] = (msg.lat / 1e7, msg.lon / 1e7, msg.relative_alt / 1000.0, now)
                     if now - last_pos_time < min_pos_interval:
                         continue
                     last_pos_time = now
@@ -844,13 +918,20 @@ async def _run_mavlink_bridge(
         # before calling recv_match so the two never race on ACK messages.
         _sar_active = threading.Event()
         _sar_stop_event = threading.Event()
-
+        _link_lost = threading.Event()
         io_thread = threading.Thread(target=_io_thread, args=(master,), daemon=True)
         io_thread.start()
 
         last_battery_pct: Optional[float] = None
 
         while True:
+            if _link_lost.is_set():
+                info["status"] = "error"
+                info["error"] = "MAVLink connection lost"
+                print(f"[SITL] {vehicle_id}: connection lost, stopping bridge")
+                await broadcast_ui({"op": "sitl_bridge_update", "bridge": dict(info)})
+                return
+
             # Route asyncio command queue -> IO thread or SAR mission thread.
             # Cap per-cycle command draining so high-rate RTB-follow updates
             # cannot starve inbound telemetry processing on the same event loop.
@@ -860,7 +941,7 @@ async def _run_mavlink_bridge(
                     payload = cmd_queue.get_nowait()
                     queued_commands_processed += 1
                     cmd_type = payload.get("command", {}).get("type")
-                    if cmd_type != "ship_relative_trajectory":
+                    if _sitl_command_cancels_ship_relative(cmd_type):
                         try:
                             _outbound.put_nowait({"command": {"type": "_cancel_ship_relative"}})
                         except _stdlib_queue.Full:
@@ -873,6 +954,7 @@ async def _run_mavlink_bridge(
                         # SAR missions need exclusive MAVLink access; run in a
                         # dedicated thread and signal the IO thread to pause.
                         _loop = asyncio.get_event_loop()
+                        expected_behavior, expected_version = _sitl_behavior_snapshot(vehicle_id)
 
                         def _forward_sar_telemetry(msg: Any) -> None:
                             try:
@@ -880,7 +962,11 @@ async def _run_mavlink_bridge(
                             except _stdlib_queue.Full:
                                 pass
 
-                        def _run_sar(p: dict[str, Any] = payload) -> None:
+                        def _run_sar(
+                            p: dict[str, Any] = payload,
+                            behavior: str = expected_behavior,
+                            version: int = expected_version,
+                        ) -> None:
                             _sar_stop_event.clear()
                             _sar_active.set()
                             try:
@@ -894,6 +980,7 @@ async def _run_mavlink_bridge(
                                 print(f"[SITL][SAR] Unhandled error: {exc}")
                             finally:
                                 _sar_active.clear()
+                                _finish_sitl_behavior(vehicle_id, behavior, version)
                         threading.Thread(target=_run_sar, daemon=True).start()
                     else:
                         _outbound.put_nowait(payload)
@@ -921,65 +1008,35 @@ async def _run_mavlink_bridge(
                 elif msg_type == "LAND_TOUCHDOWN":
                     # The IO thread confirmed real ground contact and disarmed
                     # locally; stop our guidance loop and tell the UI.
-                    await ingest_vehicle_message({
-                        "vehicle_id": vehicle_id,
-                        "vehicle_type": info["vehicle_type"],
-                        "topic": f"/vehicles/{vehicle_id}/land_on_boat",
-                        "type": "yp_ground_station/LandOnBoatTouchdown",
-                        "stamp": now,
-                        "msg": {"landed": True},
-                    })
+                    _set_sitl_behavior(vehicle_id, BEHAVIOR_IDLE)
+                    await ingest_vehicle_message(build_event(
+                        vehicle_id, info["vehicle_type"], EVENT_LAND_ON_BOAT_TOUCHDOWN, stamp=now,
+                    ))
 
                 elif msg_type == "GLOBAL_POSITION_INT":
-                    lat = msg.lat / 1e7
-                    lon = msg.lon / 1e7
-                    alt = msg.relative_alt / 1000.0
                     hdg = getattr(msg, "hdg", None)
-                    heading = (hdg / 100.0) if hdg is not None and hdg != 65535 else None
-
-                    nav_msg: dict[str, Any] = {
-                        "header": {
-                            "stamp": {"sec": int(now), "nanosec": int((now % 1) * 1e9)},
-                            "frame_id": "map",
-                        },
-                        "status": {"status": 0, "service": 1},
-                        "latitude": lat,
-                        "longitude": lon,
-                        "altitude": alt,
-                        "position_covariance": [0.0] * 9,
-                        "position_covariance_type": 0,
-                    }
-                    if heading is not None:
-                        nav_msg["heading"] = heading
-
-                    await ingest_vehicle_message({
-                        "vehicle_id": vehicle_id,
-                        "vehicle_type": info["vehicle_type"],
-                        "topic": f"/vehicles/{vehicle_id}/navsatfix",
-                        "type": "sensor_msgs/msg/NavSatFix",
-                        "stamp": now,
-                        "msg": nav_msg,
-                    })
-
-                    if last_battery_pct is not None:
-                        await ingest_vehicle_message({
-                            "vehicle_id": vehicle_id,
-                            "vehicle_type": info["vehicle_type"],
-                            "topic": f"/vehicles/{vehicle_id}/battery",
-                            "type": "sensor_msgs/msg/BatteryState",
-                            "stamp": now,
-                            "msg": {"percentage": last_battery_pct},
-                        })
+                    await ingest_vehicle_message(build_telemetry(
+                        vehicle_id,
+                        info["vehicle_type"],
+                        latitude=msg.lat / 1e7,
+                        longitude=msg.lon / 1e7,
+                        altitude=msg.relative_alt / 1000.0,
+                        heading=(hdg / 100.0) if hdg is not None and hdg != 65535 else None,
+                        behavior=_sitl_behavior_snapshot(vehicle_id)[0],
+                        autopilot={"ArduPilot": "ardupilot", "PX4": "px4"}.get(str(info.get("autopilot"))),
+                        battery={"percentage": last_battery_pct} if last_battery_pct is not None else None,
+                        stamp=now,
+                    ))
 
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
-                    await ingest_vehicle_message({
-                        "vehicle_id": vehicle_id,
-                        "vehicle_type": info["vehicle_type"],
-                        "topic": f"/vehicles/{vehicle_id}/gps_fix",
-                        "type": f"mavlink/{msg_type}",
-                        "stamp": now,
-                        "msg": _gps_raw_int_to_dict(msg, source=msg_type),
-                    })
+                    await ingest_vehicle_message(build_telemetry(
+                        vehicle_id,
+                        info["vehicle_type"],
+                        behavior=_sitl_behavior_snapshot(vehicle_id)[0],
+                        autopilot={"ArduPilot": "ardupilot", "PX4": "px4"}.get(str(info.get("autopilot"))),
+                        gps=gps_block_from_mavlink(msg),
+                        stamp=now,
+                    ))
 
             # Yield to event loop; shorter sleep when actively draining data
             await asyncio.sleep(0.0 if processed else 0.02)
@@ -1073,6 +1130,10 @@ def _execute_sar_command(
             telemetry_callback=telemetry_callback,
         )
         print(f"[SITL][SAR] MOB search mission (streaming) {'COMPLETE' if ok else 'FAILED'}")
+
+
+def _sitl_command_cancels_ship_relative(command_type: Any) -> bool:
+    return command_type not in ("ship_relative_trajectory", "rtcm_data")
 
 
 def _step_sitl_ship_relative(master: Any, plan: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1316,63 +1377,11 @@ def _handle_sitl_command(master: Any, cmd_payload: dict[str, Any]) -> bool:
         lon = target.get("longitude")
         if lat is not None and lon is not None:
             vehicle_id = str(cmd_payload.get("vehicle_id") or "")
-            now = time.monotonic()
-            # Same force-once/respect-override behavior as rtb_follow above,
-            # plus reset touchdown tracking for the new attempt.
-            if now - _sitl_follow_guided_requests.get(vehicle_id, 0.0) > 1.0:
-                _sitl_guided_forced[vehicle_id] = False
-                _sitl_land_touchdown_since.pop(vehicle_id, None)
-                _sitl_land_touchdown_sent[vehicle_id] = False
-            _sitl_follow_guided_requests[vehicle_id] = now
-
-            # Real ground contact, reported by ArduCopter's own IMU/throttle-based
-            # landing detector -- not a preset altitude the boat deck may not match.
-            if _sitl_landed_state.get(vehicle_id) == _mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND:
-                if vehicle_id not in _sitl_land_touchdown_since:
-                    _sitl_land_touchdown_since[vehicle_id] = now
-                if bool(command.get("auto_disarm", True)) and not _sitl_land_touchdown_sent.get(vehicle_id, False):
-                    dwell_s = float(command.get("touchdown_dwell_s", 1.5))
-                    if now - _sitl_land_touchdown_since[vehicle_id] >= dwell_s:
-                        master.mav.command_long_send(
-                            master.target_system, master.target_component,
-                            _mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
-                            0, 0, 21196, 0, 0, 0, 0, 0,
-                        )
-                        _sitl_land_touchdown_sent[vehicle_id] = True
-                        print(f"[LAND] Onboard landing detector confirms touchdown on {vehicle_id}; disarmed.")
-                        return True
-                return False
-            _sitl_land_touchdown_since.pop(vehicle_id, None)
-
-            if not _sitl_guided_forced.get(vehicle_id, False):
-                mode_mapping = master.mode_mapping()
-                if mode_mapping and "GUIDED" in mode_mapping:
-                    master.mav.set_mode_send(
-                        master.target_system,
-                        _mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                        mode_mapping["GUIDED"],
-                    )
-                    _sitl_guided_forced[vehicle_id] = True
-            elif getattr(master, "flightmode", "GUIDED") != "GUIDED":
-                print(f"[LAND] Safety pilot has taken control of {vehicle_id}; halting land-on-boat guidance")
-                return False
-            master.mav.set_position_target_global_int_send(
-                0,
-                master.target_system,
-                master.target_component,
-                _mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                0b100111000000,
-                int(float(lat) * 1e7),
-                int(float(lon) * 1e7),
-                float(target.get("altitude") or 0.0),
-                float(command.get("velocity_north_ms") or 0.0),
-                float(command.get("velocity_east_ms") or 0.0),
-                float(command.get("sink_rate_ms") or 0.0),
-                0.0,
-                0.0,
-                0.0,
-                math.radians(float(command.get("heading") or 0.0)),
-                0.0,
+            controller = _sitl_land_controllers.setdefault(vehicle_id, LandStepController())
+            pos = _sitl_vehicle_pos.get(vehicle_id)
+            position = pos[:3] if pos is not None and time.time() - pos[3] < 1.0 else None
+            return controller.step(
+                master, command, _sitl_landed_state.get(vehicle_id, 0), position,
             )
 
     elif cmd_type == "mission_plan":
@@ -1399,15 +1408,21 @@ def _handle_sitl_command(master: Any, cmd_payload: dict[str, Any]) -> bool:
             return
 
         if bool(command.get("auto_arm_start", True)):
-            # Arm in GUIDED first (ArduCopter refuses to arm from a disarmed
-            # AUTO mode unless already flying); then switch to AUTO and start.
-            _sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
-            time.sleep(0.2)
-            _sar_missions.arm_vehicle(master)
-            time.sleep(0.2)
-            _sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
-            time.sleep(0.2)
-            _sar_missions.start_mission(master)
+            vehicle_id = str(cmd_payload.get("vehicle_id") or "")
+            is_armed = vehicles.get(vehicle_id, {}).get("armed", False)
+
+            if is_armed:
+                _sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
+                time.sleep(0.2)
+                _sar_missions.start_mission(master)
+            else:
+                _sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
+                time.sleep(0.2)
+                _sar_missions.arm_vehicle(master)
+                time.sleep(0.2)
+                _sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
+                time.sleep(0.2)
+                _sar_missions.start_mission(master)
 
     elif cmd_type == "set_mode":
         mode = command.get("mode")
@@ -1457,6 +1472,15 @@ def _handle_sitl_command(master: Any, cmd_payload: dict[str, Any]) -> bool:
             _mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
             0, 0, 0, 0, float("nan"), 0, 0, altitude_m,
         )
+
+    elif cmd_type == "set_velocity":
+        _direct_control.send_velocity(master, _mavutil, command)
+
+    elif cmd_type == "set_heading":
+        _direct_control.send_heading(master, _mavutil, command)
+
+    elif cmd_type == "rc_override":
+        _direct_control.send_rc_override(master, command)
 
     elif cmd_type == "rtcm_data":
         flags = command.get("flags", 0)
@@ -1528,6 +1552,95 @@ async def get_settings() -> dict[str, Any]:
     return {**settings, "yp_role_vehicle_id": _yp_role_vehicle_id}
 
 
+@app.post("/api/voice/interpret")
+async def interpret_voice_command(request: Request) -> JSONResponse:
+    """Transcribe and interpret one command in memory; never return or persist the transcript."""
+    user = get_current_user(request.cookies.get("auth_token"))
+    if not user:
+        return JSONResponse({"error": "Authentication required. Please login."}, status_code=401)
+    if not any(
+        _check_command_permission(user, command_type)
+        for command_type in ("takeoff", "search_grid", "waypoint", "rtb", "land_on_boat")
+    ):
+        return JSONResponse({"error": "You do not have permission for voice commands."}, status_code=403)
+
+    try:
+        content_length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        return JSONResponse({"error": "Invalid audio content length."}, status_code=400)
+    if content_length > MAX_AUDIO_BYTES:
+        return JSONResponse({"error": "Recording is too large. Keep voice commands brief."}, status_code=413)
+    audio_chunks = []
+    audio_size = 0
+    async for chunk in request.stream():
+        audio_size += len(chunk)
+        if audio_size > MAX_AUDIO_BYTES:
+            return JSONResponse({"error": "Recording is too large. Keep voice commands brief."}, status_code=413)
+        audio_chunks.append(chunk)
+    audio = b"".join(audio_chunks)
+
+    try:
+        transcript = await asyncio.to_thread(transcribe_audio, audio)
+    except VoiceRecognitionUnavailable as error:
+        return JSONResponse({"error": str(error)}, status_code=503)
+    except VoiceRecognitionError as error:
+        return JSONResponse({"error": str(error)}, status_code=422)
+    if not transcript:
+        return JSONResponse({"error": "No speech was recognized. Try again."}, status_code=422)
+
+    selected_location = None
+    latitude = request.query_params.get("selected_latitude")
+    longitude = request.query_params.get("selected_longitude")
+    if latitude is not None or longitude is not None:
+        try:
+            selected_location = {"latitude": float(latitude), "longitude": float(longitude)}
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Selected map point is invalid."}, status_code=400)
+
+    async with state_lock:
+        available_vehicles = [public_vehicle(vehicle) for vehicle in vehicles.values()]
+        yp_vehicle = _select_yp_vehicle_locked()
+        yp_vehicle_id = str(yp_vehicle.get("vehicle_id")) if yp_vehicle else None
+
+    try:
+        preview = parse_voice_command(
+            transcript,
+            available_vehicles,
+            yp_vehicle_id,
+            selected_location,
+            str(settings.get("voice_confirmation_mode", "risky")),
+        )
+    except VoiceCommandError as error:
+        return JSONResponse({"error": str(error)}, status_code=422)
+    if not _check_command_permission(user, preview["command"].get("type")):
+        return JSONResponse({"error": "You do not have permission for this voice command."}, status_code=403)
+    return JSONResponse(preview)
+
+
+@app.post("/api/voice/speak")
+async def speak_voice_text(request: Request, payload: dict[str, Any] = Body(default={})) -> Response:
+    """Synthesize a short authenticated status message to uncached WAV bytes."""
+    user = get_current_user(request.cookies.get("auth_token"))
+    if not user:
+        return JSONResponse({"error": "Authentication required. Please login."}, status_code=401)
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return JSONResponse({"error": "Speech text is required."}, status_code=400)
+    if len(text) > MAX_SPEECH_CHARACTERS:
+        return JSONResponse({"error": "Speech text is too long."}, status_code=413)
+    try:
+        audio = await asyncio.to_thread(synthesize_speech, text)
+    except VoiceSynthesisUnavailable as error:
+        return JSONResponse({"error": str(error)}, status_code=503)
+    except VoiceSynthesisError as error:
+        return JSONResponse({"error": str(error)}, status_code=422)
+    return Response(
+        content=audio,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
 @app.get("/api/rtcm/status")
 async def get_rtcm_status() -> dict[str, Any]:
     """Return the live connection status of the RTCM correction stream."""
@@ -1578,21 +1691,15 @@ def _influx_log_record(record: Any) -> dict[str, Any]:
     fields = {
         key: value
         for key, value in values.items()
-        if key not in {"result", "table", "_start", "_stop", "_time", "_measurement", "vehicle_id", "vehicle_type", "topic", "msg_type"}
+        if key not in {"result", "table", "_start", "_stop", "_time", "_measurement", "vehicle_id", "vehicle_type", "kind"}
     }
     return {
         "timestamp": _format_log_time(record.get_time()),
         "vehicle_id": values.get("vehicle_id", "unknown"),
         "vehicle_type": values.get("vehicle_type", "unknown"),
+        "kind": values.get("kind", "telemetry"),
         "fields": fields,
     }
-
-
-def _is_heartbeat_record(record: Any) -> bool:
-    """Return whether an Influx record represents a heartbeat message."""
-    message_type = str(record.values.get("msg_type", ""))
-    topic = str(record.values.get("topic", ""))
-    return message_type.lower().endswith("heartbeat") or topic.lower().rstrip("/").endswith("/heartbeat")
 
 
 def _query_log_records(start: datetime, end: datetime) -> Any:
@@ -1604,7 +1711,7 @@ def _query_log_records(start: datetime, end: datetime) -> Any:
     flux = f'''from(bucket: "{INFLUX_BUCKET}")
   |> range(start: time(v: "{start_value}"), stop: time(v: "{end_value}"))
   |> filter(fn: (r) => r._measurement == "yp_messages")
-  |> pivot(rowKey: ["_time", "vehicle_id", "vehicle_type", "topic", "msg_type"], columnKey: ["_field"], valueColumn: "_value")'''
+  |> pivot(rowKey: ["_time", "vehicle_id", "vehicle_type", "kind"], columnKey: ["_field"], valueColumn: "_value")'''
     return query_api.query_stream(query=flux, org=INFLUX_ORG)
 
 
@@ -1623,7 +1730,7 @@ def _write_shutdown_log_export() -> None:
         return
 
     try:
-        records = (record for record in _query_log_records(start_time, end_time) if not _is_heartbeat_record(record))
+        records = _query_log_records(start_time, end_time)
         first_record = next(records)
     except StopIteration:
         print("Shutdown log export: no retained flight log data to save")
@@ -1670,7 +1777,7 @@ async def export_log(
         return authorization_error
     try:
         start_time, end_time = _log_range(start, end, last_hours)
-        records = (record for record in _query_log_records(start_time, end_time) if not _is_heartbeat_record(record))
+        records = _query_log_records(start_time, end_time)
         first_record = next(records)
     except ValueError as error:
         return JSONResponse({"error": str(error)}, status_code=400)
@@ -1708,6 +1815,46 @@ async def export_log(
         media_type="application/gzip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.delete("/api/influxdb/data")
+async def delete_influxdb_data(
+    payload: dict[str, Any] = Body(default={}),
+    authorization: Optional[str] = Header(default=None),
+    auth_token: Optional[str] = Cookie(default=None),
+) -> JSONResponse:
+    """Delete all application telemetry points from the configured InfluxDB bucket."""
+    if authorization is not None:
+        if not authorization.startswith("Bearer "):
+            return JSONResponse({"error": "missing or invalid authorization header"}, status_code=401)
+        token = authorization[7:]
+    else:
+        token = auth_token
+
+    user = get_current_user(token)
+    if not user:
+        return JSONResponse({"error": "invalid or expired token"}, status_code=401)
+    if not user.has_permission("manage_users"):
+        return JSONResponse({"error": "administrator permission required"}, status_code=403)
+    if payload.get("confirmation") != "DELETE":
+        return JSONResponse({"error": "explicit DELETE confirmation required"}, status_code=400)
+    if not delete_api:
+        return JSONResponse({"error": "InfluxDB unavailable"}, status_code=503)
+
+    try:
+        await asyncio.to_thread(
+            delete_api.delete,
+            start=datetime(1970, 1, 1, tzinfo=timezone.utc),
+            stop=datetime(2262, 4, 11, 23, 47, tzinfo=timezone.utc),
+            predicate='_measurement="yp_messages"',
+            bucket=INFLUX_BUCKET,
+            org=INFLUX_ORG,
+        )
+    except Exception as error:
+        print(f"InfluxDB data deletion failed: {error}")
+        return JSONResponse({"error": "Unable to delete InfluxDB data"}, status_code=503)
+
+    return JSONResponse({"deleted": True})
 
 
 @app.put("/api/settings")
@@ -1855,6 +2002,129 @@ async def get_vehicle(vehicle_id: str) -> JSONResponse:
     return JSONResponse(public_vehicle(vehicle))
 
 
+def _authenticate_api(authorization: Optional[str], permission: Optional[str] = None) -> tuple[Optional[Any], Optional[JSONResponse]]:
+    """Resolve the bearer-token user for the programmatic API; returns (user, error_response)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return None, JSONResponse({"error": "missing or invalid authorization header"}, status_code=401)
+    user = get_current_user(authorization[7:])
+    if not user or not user.active:
+        return None, JSONResponse({"error": "invalid or expired token"}, status_code=401)
+    if permission and not user.has_permission(permission):
+        return None, JSONResponse({"error": "insufficient permissions", "required_permission": permission}, status_code=403)
+    return user, None
+
+
+def api_vehicle_state(vehicle: dict[str, Any]) -> dict[str, Any]:
+    """Compact, script-friendly vehicle state. Velocity is estimated from successive position fixes."""
+    vehicle_id = str(vehicle.get("vehicle_id") or "")
+    with _sitl_nav_lock:
+        nav = dict(_sitl_nav_states.get(vehicle_id, {}))
+    north, east = float(nav.get("vn_ms", 0.0)), float(nav.get("ve_ms", 0.0))
+    speed = math.hypot(north, east)
+    last_seen = vehicle.get("last_seen")
+    return {
+        "vehicle_id": vehicle_id,
+        "vehicle_type": vehicle.get("vehicle_type"),
+        "connected": vehicle_id in vehicle_queues,
+        "stamp": last_seen,
+        "age_s": (time.time() - float(last_seen)) if last_seen else None,
+        "position": vehicle.get("position"),
+        "heading_deg": vehicle.get("heading"),
+        "velocity": {
+            "north_ms": north,
+            "east_ms": east,
+            "speed_ms": speed,
+            "course_deg": math.degrees(math.atan2(east, north)) % 360.0 if speed > 0.2 else None,
+        },
+        "mode": vehicle.get("mode"),
+        "armed": vehicle.get("armed"),
+        "behavior": vehicle.get("behavior"),
+        "autopilot": vehicle.get("autopilot"),
+        "battery": vehicle.get("battery"),
+        "gps_fix": vehicle.get("gps_fix"),
+    }
+
+
+@app.get("/api/fleet/state")
+async def api_fleet_state(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
+    """Authenticated state of every connected vehicle for scripted control loops."""
+    _, error = _authenticate_api(authorization, "read_telemetry")
+    if error:
+        return error
+    async with state_lock:
+        states = [api_vehicle_state(vehicle) for vehicle in vehicles.values()]
+    return JSONResponse({"stamp": time.time(), "vehicles": states})
+
+
+@app.get("/api/vehicles/{vehicle_id}/state")
+async def api_single_vehicle_state(vehicle_id: str, authorization: Optional[str] = Header(default=None)) -> JSONResponse:
+    """Authenticated state of one vehicle, including its active map overlays."""
+    _, error = _authenticate_api(authorization, "read_telemetry")
+    if error:
+        return error
+    async with state_lock:
+        vehicle = vehicles.get(vehicle_id)
+        state = api_vehicle_state(vehicle) if vehicle else None
+    if state is None:
+        return JSONResponse({"error": "vehicle not found"}, status_code=404)
+    state["overlays"] = {
+        "waypoint": shared_waypoints.get(vehicle_id),
+        "mission_plan": shared_mission_plans.get(vehicle_id),
+        "sar_pattern": shared_sar_patterns.get(vehicle_id),
+        "ship_relative_plan": shared_ship_relative_plans.get(vehicle_id),
+    }
+    state["stamp_server"] = time.time()
+    return JSONResponse(state)
+
+
+@app.post("/api/vehicles/{vehicle_id}/command")
+async def api_vehicle_command(
+    vehicle_id: str,
+    command: dict[str, Any] = Body(default={}),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    """Send a command to one vehicle on behalf of an API user.
+
+    The request body is the command itself (e.g. ``{"type": "waypoint", "target": {...}}``). The command takes
+    exactly the path of a UI command, so map overlays update for every operator, and is attributed to the caller.
+    """
+    cmd_type = command.get("type")
+    required_permission = COMMAND_PERMISSIONS.get(cmd_type)
+    if required_permission is None:
+        _, error = _authenticate_api(authorization)
+        return error or JSONResponse({"error": f"unsupported command type: {cmd_type!r}"}, status_code=400)
+    user, error = _authenticate_api(authorization, required_permission)
+    if error:
+        return error
+
+    async with state_lock:
+        vehicle = vehicles.get(vehicle_id)
+        position = dict(vehicle.get("position") or {}) if vehicle else {}
+        ship_known = command.get("ship_vehicle_id") in vehicles
+    if vehicle is None:
+        return JSONResponse({"error": "vehicle not found"}, status_code=404)
+    if vehicle_id not in vehicle_queues:
+        return JSONResponse({"error": "vehicle not connected", "delivered": False}, status_code=409)
+    try:
+        clean = normalize_api_command(command, default_altitude=position.get("altitude"))
+    except CommandValidationError as error:
+        return JSONResponse({"error": str(error)}, status_code=400)
+    if clean["type"] == "ship_relative_trajectory" and not ship_known:
+        return JSONResponse({"error": f"ship vehicle not found: {clean['ship_vehicle_id']}"}, status_code=404)
+
+    ack = await route_command(vehicle_id, clean, source="api", issued_by=user.username)
+    if ack is None:
+        return JSONResponse({"error": "command was not routed"}, status_code=500)
+    delivered = bool(ack.get("delivered"))
+    body = {
+        "ok": delivered,
+        "delivered": delivered,
+        "ack": {key: ack[key] for key in ("command_id", "vehicle_id", "source", "issued_by", "stamp", "command") if key in ack},
+    }
+    if not delivered:
+        body["error"] = "vehicle disconnected before the command could be delivered"
+    return JSONResponse(body, status_code=200 if delivered else 409)
+
 def _select_yp_vehicle_locked() -> Optional[dict[str, Any]]:
     """Pick the mother-vessel source while holding ``state_lock``.
 
@@ -1954,7 +2224,7 @@ async def trigger_mob(payload: dict[str, Any] = Body(default={}), authorization:
                 # Tier 1 — UAV SITL bridge (best: real ArduPilot MAVLink execution)
                 next(
                     (v for v in vehicles.values()
-                     if v.get("vehicle_type") == "uav"
+                     if v.get("vehicle_type") in ("uav", "uavf")
                      and v.get("connected")
                      and v["vehicle_id"] in sitl_bridges),
                     None,
@@ -1978,7 +2248,7 @@ async def trigger_mob(payload: dict[str, Any] = Body(default={}), authorization:
                 # Tier 4 — sim UAV (visual-only fallback for testing)
                 or next(
                     (v for v in vehicles.values()
-                     if v.get("vehicle_type") == "uav"
+                     if v.get("vehicle_type") in ("uav", "uavf")
                      and v.get("connected")
                      and v["vehicle_id"].startswith("sim-")),
                     None,
@@ -2030,6 +2300,8 @@ async def vehicle_ws(websocket: WebSocket, vehicle_id: str) -> None:
         while True:
             payload = await websocket.receive_json()
             payload.setdefault("vehicle_id", vehicle_id)
+            if payload.pop("simulated", False):
+                _simulated_vehicle_ids.add(vehicle_id)
             await ingest_vehicle_message(payload)
 
     async def send_loop() -> None:
@@ -2049,6 +2321,7 @@ async def vehicle_ws(websocket: WebSocket, vehicle_id: str) -> None:
         # A replacement connection may already own this vehicle's queue.
         if vehicle_queues.get(vehicle_id) is queue:
             vehicle_queues.pop(vehicle_id, None)
+            _simulated_vehicle_ids.discard(vehicle_id)
             async with state_lock:
                 vehicles.pop(vehicle_id, None)
             await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
@@ -2086,18 +2359,66 @@ async def ui_ws(websocket: WebSocket, token: Optional[str] = None) -> None:
             payload = await websocket.receive_json()
             if payload.get("op") == "command":
                 # Check permissions for the command type
-                cmd_type = payload.get("command", {}).get("type")
+                command = payload.get("command", {})
+                cmd_type = command.get("type")
                 if not _check_command_permission(user, cmd_type):
                     await websocket.send_json({
                         "error": "Insufficient permissions for this command",
                         "command_type": cmd_type
                     })
                     continue
-                await route_command(payload.get("vehicle_id"), payload.get("command", {}), source="ui")
+                if cmd_type == "ship_relative_circle":
+                    try:
+                        command = normalize_api_command(command)
+                    except CommandValidationError as error:
+                        await websocket.send_json({"error": str(error), "command_type": cmd_type})
+                        continue
+                    async with state_lock:
+                        ship_known = command["ship_vehicle_id"] in vehicles
+                    if not ship_known:
+                        await websocket.send_json({
+                            "error": f"ship vehicle not found: {command['ship_vehicle_id']}",
+                            "command_type": cmd_type,
+                        })
+                        continue
+                await route_command(payload.get("vehicle_id"), command, source="ui", issued_by=user.username)
     except WebSocketDisconnect:
         pass
     finally:
         ui_connections.discard(websocket)
+
+
+@app.websocket("/ws/api")
+async def api_ws(websocket: WebSocket) -> None:
+    """Stream vehicle state and command acks to scripts.
+
+    Authenticate with an ``Authorization: Bearer <token>`` header (or the auth cookie). After the initial
+    ``snapshot`` the client may send ``{"op": "subscribe", "vehicle_ids": [...]}`` to filter; null means all.
+    """
+    await websocket.accept()
+    authorization = websocket.headers.get("authorization")
+    if not authorization and websocket.cookies.get("auth_token"):
+        authorization = f"Bearer {websocket.cookies['auth_token']}"
+    _, error = _authenticate_api(authorization, "read_telemetry")
+    if error:
+        await websocket.send_json({"error": "Authentication required or insufficient permissions."})
+        await websocket.close(code=4001, reason="Unauthorized")
+        return
+
+    api_connections[websocket] = None
+    try:
+        async with state_lock:
+            await websocket.send_json({"op": "snapshot", "vehicles": [api_vehicle_state(v) for v in vehicles.values()]})
+        while True:
+            message = await websocket.receive_json()
+            if isinstance(message, dict) and message.get("op") == "subscribe":
+                ids = message.get("vehicle_ids")
+                api_connections[websocket] = {str(i) for i in ids} if isinstance(ids, list) and ids else None
+                await websocket.send_json({"op": "subscribed", "vehicle_ids": sorted(api_connections[websocket] or [])})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        api_connections.pop(websocket, None)
 
 
 @app.websocket("/ws/ship_state")
@@ -2133,30 +2454,93 @@ def _check_command_permission(user: "User", cmd_type: Optional[str]) -> bool:
     if not user or not user.active:
         return False
     
-    # Map command types to required permissions
-    command_permissions = {
-        "waypoint": "send_waypoint",
-        "rtb": "send_rtb",
-        "set_mode": "set_vehicle_mode",
-        "cancel_sar": "cancel_sar",
-        "search_grid": "search_grid",
-        "mob": "trigger_mob",
-        "land_on_boat": "send_rtb",
-        "clear_sar_pattern": "cancel_sar",
-        "mission_plan": "upload_mission",
-        "ship_relative_trajectory": "upload_mission",
-        "trajectory": "send_waypoint",
-        "arm": "arm_disarm",
-        "disarm": "arm_disarm",
-        "takeoff": "arm_disarm",
-    }
-    
-    required_permission = command_permissions.get(cmd_type)
+    required_permission = COMMAND_PERMISSIONS.get(cmd_type)
     if not required_permission:
         return False
     
     return user.has_permission(required_permission)
 
+
+
+@app.get("/api/openmct/vehicles")
+async def get_openmct_vehicles() -> JSONResponse:
+    """List vehicle IDs with telemetry still inside the configured retention window."""
+    if not query_api:
+        return JSONResponse({"error": "InfluxDB unavailable"}, status_code=503)
+
+    retention_seconds = float(settings["message_retention_seconds"])
+    flux_query = f'''
+        from(bucket: {json.dumps(INFLUX_BUCKET)})
+            |> range(start: -{int(retention_seconds)}s)
+            |> filter(fn: (r) => r._measurement == "yp_messages")
+            |> last()
+            |> keep(columns: ["vehicle_id"])
+            |> group()
+            |> distinct(column: "vehicle_id")
+    '''
+
+    try:
+        tables = query_api.query(query=flux_query, org=INFLUX_ORG)
+        vehicle_ids = sorted({
+            str(record.get_value())
+            for table in tables
+            for record in table.records
+            if record.get_value()
+        })
+        return JSONResponse({"vehicles": vehicle_ids, "retention_seconds": retention_seconds})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=503)
+
+
+@app.get("/api/openmct/history/{vehicle_id}/{measurement}/{field}")
+async def get_openmct_history(
+    vehicle_id: str,
+    measurement: str,
+    field: str,
+    start: float = Query(..., description="Start time in epoch milliseconds"),
+    end: float = Query(..., description="End time in epoch milliseconds"),
+):
+    """
+    Query InfluxDB for historical field values within a time window for OpenMCT plots.
+    """
+    if not query_api:
+        return JSONResponse({"error": "InfluxDB unavailable"}, status_code=503)
+    if measurement != "yp_messages":
+        return JSONResponse({"error": "Unsupported measurement"}, status_code=400)
+    if start >= end:
+        return JSONResponse({"error": "start must be before end"}, status_code=400)
+
+    # Convert milliseconds to ISO 8601 string for Flux
+    start_iso = datetime.fromtimestamp(start / 1000.0, tz=timezone.utc).isoformat()
+    end_iso = datetime.fromtimestamp(end / 1000.0, tz=timezone.utc).isoformat()
+    measurement_value = json.dumps(measurement)
+    vehicle_value = json.dumps(vehicle_id)
+    field_value = json.dumps(field)
+
+    flux_query = f'''
+    from(bucket: {json.dumps(INFLUX_BUCKET)})
+      |> range(start: time(v: "{start_iso}"), stop: time(v: "{end_iso}"))
+      |> filter(fn: (r) => r._measurement == {measurement_value})
+      |> filter(fn: (r) => r.vehicle_id == {vehicle_value})
+      |> filter(fn: (r) => r.kind == "telemetry")
+      |> filter(fn: (r) => r._field == {field_value})
+      |> group()
+      |> sort(columns: ["_time"])
+    '''
+
+    try:
+        tables = query_api.query(query=flux_query, org=INFLUX_ORG)
+        results = []
+        for table in tables:
+            for record in table.records:
+                results.append({
+                    "timestamp": int(record.get_time().timestamp() * 1000), # epoch ms
+                    "value": record.get_value(),
+                    "id": f"{vehicle_id}.{field}"
+                })
+        return JSONResponse(results)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 @app.websocket("/ws/rosbridge")
 async def rosbridge_ws(websocket: WebSocket) -> None:
@@ -2174,9 +2558,6 @@ async def rosbridge_ws(websocket: WebSocket) -> None:
                 await websocket.send_json({"op": "status", "level": "info", "msg": f"subscribed {topic}"})
             elif op == "unsubscribe" and topic:
                 ros_connections[websocket].discard(topic)
-            elif op == "publish" and topic:
-                msg = ros_publish_to_vehicle_message(payload)
-                await ingest_vehicle_message(msg)
             elif op == "command":
                 await route_command(payload.get("vehicle_id"), payload.get("command", {}), source="rosbridge")
     except WebSocketDisconnect:
@@ -2300,41 +2681,33 @@ async def detector_ws(websocket: WebSocket) -> None:
 async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
     """Update vehicle state from an incoming telemetry message and fan it out to clients."""
     received_at = time.time()
-    now = float(payload.get("stamp") or received_at)
-    vehicle_id = str(payload.get("vehicle_id") or topic_vehicle_id(payload.get("topic", "")) or "unknown")
+    try:
+        now = float(payload.get("stamp") or received_at)
+    except (TypeError, ValueError):
+        now = received_at
+    # Hardware bridges without a synced clock (e.g. a Pi with no RTC/NTP) send bogus
+    # stamps, which files telemetry outside the history window; trust server time instead.
+    if abs(now - received_at) > MAX_VEHICLE_CLOCK_SKEW_S:
+        now = received_at
+    vehicle_id = str(payload.get("vehicle_id") or "unknown")
     # Natural type from the message payload; stored so clearing the YP role can revert it.
     natural_type = normalize_vehicle_type(payload.get("vehicle_type") or infer_vehicle_type(vehicle_id))
     # Apply YP role override: designate this vehicle as the mother vessel.
     vehicle_type = "yp" if _yp_role_vehicle_id and vehicle_id == _yp_role_vehicle_id else natural_type
-    topic = str(payload.get("topic") or f"/vehicles/{vehicle_id}/unknown")
-    msg_type = str(payload.get("type") or payload.get("msg_type") or "unknown")
-    msg = payload.get("msg", {})
+    op = payload.get("op")
 
-    if "GPS_RAW_INT" in msg_type or "GPS2_RAW" in msg_type:
-        last_logged_at = _last_gps_fix_log_at.get(vehicle_id, 0.0)
-        if received_at - last_logged_at >= 10.0:
-            _last_gps_fix_log_at[vehicle_id] = received_at
-            print(f"[GPS] Received {msg_type} from {vehicle_id} at {received_at:.3f} (payload stamp {now:.3f})")
+    if op == "event":
+        await _handle_vehicle_event(vehicle_id, vehicle_type, str(payload.get("event") or ""), now)
+        return
 
-    if msg_type == "yp_ground_station/MissionComplete":
-        shared_mission_completion_targets.pop(vehicle_id, None)
-        if shared_mission_plans.pop(vehicle_id, None) is not None:
-            await broadcast_ui({"op": "mission_plan_cleared", "vehicle_id": vehicle_id})
+    nav = _parse_position(payload.get("position"))
+    heading = _parse_heading(payload.get("heading"))
+    behavior = payload.get("behavior")
+    gps = payload.get("gps") if isinstance(payload.get("gps"), dict) else None
+    battery = payload.get("battery") if isinstance(payload.get("battery"), dict) else None
+    is_telemetry = op == "telemetry"
 
-    if msg_type == "yp_ground_station/LandOnBoatTouchdown":
-        # The bridge confirmed real ground contact (onboard landing detector)
-        # and already disarmed locally; just stop our guidance loop and tell the UI.
-        await _stop_land_on_boat(vehicle_id)
-        await broadcast_ui({"op": "land_on_boat_touchdown", "vehicle_id": vehicle_id})
-
-    update: dict[str, Any] = {
-        "vehicle_id": vehicle_id,
-        "vehicle_type": vehicle_type,
-        "topic": topic,
-        "type": msg_type,
-        "stamp": now,
-        "msg": msg,
-    }
+    update: dict[str, Any] = {**payload, "vehicle_id": vehicle_id, "vehicle_type": vehicle_type, "stamp": now}
     mission_completed = False
 
     async with state_lock:
@@ -2345,7 +2718,6 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
                 "vehicle_type": vehicle_type,
                 "connected": True,
                 "last_seen": now,
-                "messages": {},
                 "history": deque(maxlen=HISTORY_MAX_POINTS),
             },
         )
@@ -2354,15 +2726,19 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
         vehicle["connected"] = True
         vehicle["last_seen"] = now
         vehicle["last_seen_age"] = 0
-        vehicle["messages"][topic] = {"type": msg_type, "stamp": now, "msg": msg}
 
-        # Extract dynamic video streams from the payload ---
         if "video" in payload:
             vehicle["video"] = payload["video"]
-        elif "video" in msg:
-            vehicle["video"] = msg["video"]
 
-        nav = extract_navsatfix(topic, msg_type, msg)
+        if isinstance(behavior, str) and behavior:
+            vehicle["behavior"] = behavior
+        if isinstance(payload.get("mode"), str):
+            vehicle["mode"] = payload["mode"]
+        if isinstance(payload.get("armed"), bool):
+            vehicle["armed"] = payload["armed"]
+        if isinstance(payload.get("autopilot"), str) and payload["autopilot"]:
+            vehicle["autopilot"] = payload["autopilot"].lower()
+
         if nav:
             vehicle["position"] = nav
             vehicle["history"].append({"stamp": now, **nav})
@@ -2382,14 +2758,13 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
                         vehicle.get("vehicle_type", "uav"),
                         nav,
                     )
+                    if (
+                        payload.get("behavior") in ("idle", "manual")
+                        and vehicle_id not in _rtb_follow_tasks
+                        and vehicle_id not in _land_on_boat_tasks
+                    ):
+                        deconfliction_engine.clear_mission_if_idle(vehicle_id)
 
-        pose = extract_pose(topic, msg_type, msg)
-        if pose:
-            vehicle["pose"] = pose
-            if "heading" not in vehicle and pose.get("yaw_deg") is not None:
-                vehicle["heading"] = pose["yaw_deg"]
-
-        heading = extract_heading(msg)
         if heading is not None:
             vehicle["heading"] = heading
 
@@ -2416,11 +2791,14 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
                     "stamp": now,
                 }
 
-        battery = extract_battery(topic, msg_type, msg)
         if battery:
-            vehicle["battery"] = battery
+            vehicle["battery"] = {
+                "percentage": battery.get("percentage"),
+                "voltage": battery.get("voltage"),
+                "current": battery.get("current"),
+            }
 
-        gps_fix = extract_gps_fix(topic, msg_type, msg)
+        gps_fix = _gps_block_to_fix(gps) if gps else None
         if gps_fix:
             previous_gps_fix = vehicle.get("gps_fix") or {}
             if (
@@ -2433,14 +2811,96 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
         # Strip history from the per-message update — it grows to thousands of entries
         # and would otherwise be serialised and sent to the UI 75+ times per second.
         # The initial /ws/ui snapshot sends the full history; clients accumulate
-        # subsequent positions locally from the NavSatFix messages.
+        # subsequent positions locally from telemetry messages.
         slim_snapshot = {k: v for k, v in vehicle_snapshot.items() if k != "history"}
 
     if mission_completed:
         await broadcast_ui({"op": "mission_plan_cleared", "vehicle_id": vehicle_id})
-    write_influx(update)
+    if not is_telemetry:
+        # Non-telemetry bridge messages (e.g. video_stream_update) only refresh vehicle state.
+        await broadcast_ui({"op": "vehicle_update", "vehicle": slim_snapshot})
+        return
+    write_influx("telemetry", vehicle_id, vehicle_type, now, _telemetry_influx_fields(update), throttle_key="telemetry" if nav else "telemetry_aux")
     await broadcast_ui({"op": "vehicle_update", "vehicle": slim_snapshot, "message": update})
-    await broadcast_ros(topic, msg, msg_type)
+    if nav:
+        await broadcast_ros(f"/vehicles/{vehicle_id}/navsatfix", {**nav, **({"heading": heading} if heading is not None else {})}, "sensor_msgs/msg/NavSatFix")
+
+
+async def _handle_vehicle_event(vehicle_id: str, vehicle_type: str, event: str, stamp: float) -> None:
+    """React to a one-shot bridge event and record it for history."""
+    if event == "mission_complete":
+        shared_mission_completion_targets.pop(vehicle_id, None)
+        if shared_mission_plans.pop(vehicle_id, None) is not None:
+            await broadcast_ui({"op": "mission_plan_cleared", "vehicle_id": vehicle_id})
+    elif event == "land_on_boat_touchdown":
+        # The bridge confirmed real ground contact (onboard landing detector)
+        # and already disarmed locally; just stop our guidance loop and tell the UI.
+        await _stop_land_on_boat(vehicle_id)
+        await broadcast_ui({"op": "land_on_boat_touchdown", "vehicle_id": vehicle_id})
+    await broadcast_ui({
+        "op": "event",
+        "vehicle_id": vehicle_id,
+        "vehicle_type": vehicle_type,
+        "stamp": stamp,
+        "event": event,
+    })
+    write_influx("event", vehicle_id, vehicle_type, stamp, {"event": event})
+
+
+def _parse_position(value: Any) -> Optional[dict[str, float]]:
+    """Validate a telemetry `position` block into latitude/longitude/altitude floats."""
+    if not isinstance(value, dict) or "latitude" not in value or "longitude" not in value:
+        return None
+    try:
+        return {
+            "latitude": float(value["latitude"]),
+            "longitude": float(value["longitude"]),
+            "altitude": float(value.get("altitude") or 0.0),
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_heading(value: Any) -> Optional[float]:
+    """Normalize a heading to 0-360 degrees, or None if absent/invalid."""
+    if value is None:
+        return None
+    try:
+        return float(value) % 360
+    except (TypeError, ValueError):
+        return None
+
+
+def _gps_block_to_fix(gps: dict[str, Any]) -> dict[str, Any]:
+    """Map the telemetry `gps` block onto the client-facing `gps_fix` shape."""
+    return {
+        "fix_type": int(gps.get("fix_type") or 0),
+        "fix_type_label": gps.get("fix_type_label") or GPS_FIX_TYPE_LABELS.get(int(gps.get("fix_type") or 0), "Unknown"),
+        "satellites_visible": gps.get("satellites"),
+        "horizontal_accuracy_m": gps.get("h_acc_m"),
+        "vertical_accuracy_m": gps.get("v_acc_m"),
+    }
+
+
+def _telemetry_influx_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Flatten a telemetry message into stable InfluxDB field names used by OpenMCT."""
+    fields: dict[str, Any] = {}
+    position = payload.get("position") or {}
+    for key in ("latitude", "longitude", "altitude"):
+        fields[key] = position.get(key)
+    fields["heading"] = payload.get("heading")
+    fields["behavior"] = payload.get("behavior")
+    fields["mode"] = payload.get("mode")
+    fields["armed"] = payload.get("armed")
+    battery = payload.get("battery") or {}
+    for key in ("percentage", "voltage", "current"):
+        fields[f"battery_{key}"] = battery.get(key)
+    gps = payload.get("gps") or {}
+    fields["gps_fix_type"] = gps.get("fix_type")
+    fields["gps_satellites"] = gps.get("satellites")
+    fields["gps_h_acc_m"] = gps.get("h_acc_m")
+    fields["gps_v_acc_m"] = gps.get("v_acc_m")
+    return fields
 
 
 def _compute_sar_waypoints(command: dict[str, Any]) -> list[list[float]]:
@@ -2478,10 +2938,15 @@ def _compute_sar_waypoints(command: dict[str, Any]) -> list[list[float]]:
         return []
 
 
-async def route_command(vehicle_id: Optional[str], command: dict[str, Any], source: str) -> None:
-    """Route an operator command to a vehicle, handling RTB-follow and SAR pattern broadcast specially."""
+async def route_command(
+    vehicle_id: Optional[str], command: dict[str, Any], source: str, issued_by: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Route an operator command to a vehicle, handling RTB-follow and SAR pattern broadcast specially.
+
+    Returns the command ack (including ``command_id`` and ``delivered``), or None when no vehicle was given.
+    """
     if not vehicle_id:
-        return
+        return None
 
     cmd_type = command.get("type")
     is_temporary_avoidance = source == "deconfliction"
@@ -2509,15 +2974,20 @@ async def route_command(vehicle_id: Optional[str], command: dict[str, Any], sour
             shared_waypoints[vehicle_id] = waypoint
             await broadcast_ui({"op": "waypoint_overlay", "waypoint": waypoint})
 
+    if not is_temporary_avoidance and cmd_type in WAYPOINT_CLEARING_COMMANDS:
+        if shared_waypoints.pop(vehicle_id, None) is not None:
+            await broadcast_ui({"op": "waypoint_cleared", "vehicle_id": vehicle_id})
+
+    sar_cancelled = False
     if not is_temporary_avoidance and cmd_type in ("rtb", "cancel_sar", "waypoint"):
         if shared_sar_patterns.pop(vehicle_id, None) is not None:
+            sar_cancelled = cmd_type == "cancel_sar"
             await broadcast_ui({"op": "sar_pattern_cleared", "vehicle_id": vehicle_id})
 
     if cmd_type == "clear_sar_pattern":
         if shared_sar_patterns.pop(vehicle_id, None) is not None:
             await broadcast_ui({"op": "sar_pattern_cleared", "vehicle_id": vehicle_id})
-        await _emit_command_ack(vehicle_id, command, source)
-        return
+        return await _emit_command_ack(vehicle_id, command, source, issued_by)
 
     # Any operator command except RTB or Land should terminate active RTB-follow / Landing
     if source not in ("rtb_follow", "land_on_boat") and cmd_type not in ("rtb", "land_on_boat"):
@@ -2528,14 +2998,12 @@ async def route_command(vehicle_id: Optional[str], command: dict[str, Any], sour
         if vehicle_id in vehicles:
             await _update_deconfliction_state(vehicle_id, vehicles[vehicle_id], command)
         await _start_rtb_follow(vehicle_id, source)
-        await _emit_command_ack(vehicle_id, command, source)
-        return
+        return await _emit_command_ack(vehicle_id, command, source, issued_by)
 
     # HANDLER FOR LAND COMMANDS
     if cmd_type == "land_on_boat":
         await _start_land_on_boat(vehicle_id, source)
-        await _emit_command_ack(vehicle_id, command, source)
-        return
+        return await _emit_command_ack(vehicle_id, command, source, issued_by)
 
     # Broadcast SAR flight-path pattern to the UI before dispatching
     if cmd_type in ("search_grid", "mob"):
@@ -2555,7 +3023,7 @@ async def route_command(vehicle_id: Optional[str], command: dict[str, Any], sour
         # For websocket sim vehicles only, embed full 3-D waypoints so
         # sim_vehicle.py can navigate the pattern visually. Do not attach this
         # list for hardware bridges.
-        if vehicle_id.startswith("sim-") and sar_waypoints:
+        if (vehicle_id.startswith("sim-") or vehicle_id in _simulated_vehicle_ids) and sar_waypoints:
             command = {**command, "sim_waypoints": sar_waypoints}
 
     if cmd_type == "mission_plan":
@@ -2601,7 +3069,15 @@ async def route_command(vehicle_id: Optional[str], command: dict[str, Any], sour
     if vehicle_id in vehicles and not is_temporary_avoidance:
         await _update_deconfliction_state(vehicle_id, vehicles[vehicle_id], command)
 
-    await _dispatch_vehicle_command(vehicle_id, command, source, emit_ack=True, write_log=True)
+    return await _dispatch_vehicle_command(
+        vehicle_id,
+        command,
+        source,
+        emit_ack=True,
+        write_log=True,
+        sar_cancelled=sar_cancelled if cmd_type == "cancel_sar" else None,
+        issued_by=issued_by,
+    )
 
 
 async def _dispatch_vehicle_command(
@@ -2611,15 +3087,24 @@ async def _dispatch_vehicle_command(
     *,
     emit_ack: bool,
     write_log: bool,
+    sar_cancelled: Optional[bool] = None,
+    issued_by: Optional[str] = None,
 ) -> dict[str, Any]:
     """Queue a command for delivery to a vehicle, optionally logging and acking it."""
+    if vehicle_id in sitl_bridges:
+        behavior = _behavior_for_command(command.get("type"), source)
+        if behavior:
+            _set_sitl_behavior(vehicle_id, behavior)
     payload = {
         "op": "command",
+        "command_id": uuid.uuid4().hex,
         "vehicle_id": vehicle_id,
         "source": source,
         "stamp": time.time(),
         "command": command,
     }
+    if issued_by:
+        payload["issued_by"] = issued_by
     queue = vehicle_queues.get(vehicle_id)
     if queue:
         await queue.put(payload)
@@ -2629,47 +3114,49 @@ async def _dispatch_vehicle_command(
 
     if write_log:
         write_influx(
-            {
-                "vehicle_id": vehicle_id,
-                "vehicle_type": infer_vehicle_type(vehicle_id),
-                "topic": f"/vehicles/{vehicle_id}/commands",
-                "type": "yp_ground_station/Command",
-                "stamp": payload["stamp"],
-                "msg": command,
-            }
+            "command",
+            vehicle_id,
+            infer_vehicle_type(vehicle_id),
+            payload["stamp"],
+            {**command, "command_type": command.get("type"), "source": source, "issued_by": issued_by},
         )
         await broadcast_ros(f"/vehicles/{vehicle_id}/commands", command, "yp_ground_station/Command")
 
     if emit_ack:
         ack_payload = dict(payload)
         ack_payload["op"] = "command_ack"
+        if sar_cancelled is not None:
+            ack_payload["sar_cancelled"] = sar_cancelled
         await broadcast_ui(ack_payload)
 
     return payload
 
 
-async def _emit_command_ack(vehicle_id: str, command: dict[str, Any], source: str) -> None:
+async def _emit_command_ack(
+    vehicle_id: str, command: dict[str, Any], source: str, issued_by: Optional[str] = None,
+) -> dict[str, Any]:
     """Log a command and broadcast a command_ack event without queuing delivery."""
     payload = {
         "op": "command_ack",
+        "command_id": uuid.uuid4().hex,
         "vehicle_id": vehicle_id,
         "source": source,
         "stamp": time.time(),
         "command": command,
         "delivered": vehicle_id in vehicle_queues,
     }
+    if issued_by:
+        payload["issued_by"] = issued_by
     write_influx(
-        {
-            "vehicle_id": vehicle_id,
-            "vehicle_type": infer_vehicle_type(vehicle_id),
-            "topic": f"/vehicles/{vehicle_id}/commands",
-            "type": "yp_ground_station/Command",
-            "stamp": payload["stamp"],
-            "msg": command,
-        }
+        "command",
+        vehicle_id,
+        infer_vehicle_type(vehicle_id),
+        payload["stamp"],
+        {**command, "command_type": command.get("type"), "source": source, "issued_by": issued_by},
     )
     await broadcast_ui(payload)
     await broadcast_ros(f"/vehicles/{vehicle_id}/commands", command, "yp_ground_station/Command")
+    return payload
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -3029,7 +3516,7 @@ async def _start_land_on_boat(vehicle_id: str, source: str) -> None:
 
 
 async def _land_on_boat_loop(vehicle_id: str) -> None:
-    """Track the moving pad, descend to a hover clearance, and hold there.
+    """Track the moving pad horizontally, then descend until touchdown.
 
     The vehicle bridge (not this loop) confirms actual ground contact via
     ArduCopter's onboard landing detector and disarms locally, then reports
@@ -3037,10 +3524,15 @@ async def _land_on_boat_loop(vehicle_id: str) -> None:
     """
     STATE_APPROACH = 0
     STATE_DESCENT = 1
-    STATE_HOVER = 2
 
     current_state = STATE_APPROACH
-    target_alt_m: Optional[float] = None
+    legacy_alt_m: Optional[float] = None
+    last_status_log_s = 0.0
+    # Low-pass filtered YP course-over-ground velocity (north, east).
+    yp_vn_f = 0.0
+    yp_ve_f = 0.0
+    last_yp_stamp = 0.0
+    last_pad: Optional[tuple[float, float, float]] = None  # lat, lon, heading
 
     try:
         while True:
@@ -3059,77 +3551,115 @@ async def _land_on_boat_loop(vehicle_id: str) -> None:
                 yp_pos = yp_vehicle.get("position") or {}
 
                 if yp_pos.get("latitude") is None or target_pos.get("latitude") is None:
-                    target_alt_m = None
+                    legacy_alt_m = None
                 else:
-                    yp_heading = float(yp_vehicle.get("heading") or 0.0) % 360.0
-
+                    now_wall_s = time.time()
                     yp_history = yp_vehicle.get("history") or []
-                    yp_speed_mps = 0.0
-                    if len(yp_history) >= 2:
-                        p1, p2 = yp_history[-2], yp_history[-1]
-                        dt = float(p2.get("stamp") or 0) - float(p1.get("stamp") or 0)
-                        if dt > 0:
-                            yp_speed_mps = _haversine_m(
-                                p1["latitude"], p1["longitude"],
-                                p2["latitude"], p2["longitude"],
-                            ) / dt
+                    yp_stamp = float(yp_history[-1].get("stamp") or 0.0) if yp_history else 0.0
+                    yp_age_s = now_wall_s - yp_stamp if yp_stamp else float("inf")
+                    max_age_s = float(settings.get("land_on_boat_max_data_age_s", LAND_ON_BOAT_MAX_DATA_AGE_S))
+                    yp_stale = yp_age_s > max_age_s
 
-                    pad_lat, pad_lon = _destination_point(
-                        float(yp_pos["latitude"]),
-                        float(yp_pos["longitude"]),
-                        yp_heading + 180.0,
-                        float(settings.get("land_on_boat_pad_offset_m", LAND_ON_BOAT_PAD_OFFSET_M)),
-                    )
+                    if not yp_stale and yp_stamp != last_yp_stamp:
+                        last_yp_stamp = yp_stamp
+                        # Displacement over the last ~2 s of YP fixes, then an EMA.
+                        newest = yp_history[-1]
+                        oldest = newest
+                        for sample in reversed(yp_history):
+                            if yp_stamp - float(sample.get("stamp") or 0.0) > LAND_ON_BOAT_YP_VEL_WINDOW_S:
+                                break
+                            oldest = sample
+                        span_s = yp_stamp - float(oldest.get("stamp") or 0.0)
+                        if span_s >= 0.5:
+                            d_n = math.radians(newest["latitude"] - oldest["latitude"]) * EARTH_RADIUS_M
+                            d_e = (
+                                math.radians(newest["longitude"] - oldest["longitude"])
+                                * EARTH_RADIUS_M
+                                * math.cos(math.radians(newest["latitude"]))
+                            )
+                            raw_vn, raw_ve = d_n / span_s, d_e / span_s
+                            if math.hypot(raw_vn, raw_ve) < LAND_ON_BOAT_YP_MIN_SPEED_MS:
+                                raw_vn = raw_ve = 0.0  # GPS jitter, not motion
+                            yp_vn_f += LAND_ON_BOAT_YP_VEL_ALPHA * (raw_vn - yp_vn_f)
+                            yp_ve_f += LAND_ON_BOAT_YP_VEL_ALPHA * (raw_ve - yp_ve_f)
+
+                    if yp_stale:
+                        # Never extrapolate a stale pad: hold the last good pad point, zero feed-forward.
+                        yp_vn_f = yp_ve_f = 0.0
+                        if time.monotonic() - last_status_log_s >= 1.0:
+                            last_status_log_s = time.monotonic()
+                            print(f"[LAND] YP data {yp_age_s:.1f}s old (> {max_age_s:.1f}s); holding altitude on {vehicle_id}")
+
+                    if not yp_stale or last_pad is None:
+                        yp_heading = float(yp_vehicle.get("heading") or 0.0) % 360.0
+                        pad_lat, pad_lon = _destination_point(
+                            float(yp_pos["latitude"]),
+                            float(yp_pos["longitude"]),
+                            yp_heading + 180.0,
+                            float(settings.get("land_on_boat_pad_offset_m", LAND_ON_BOAT_PAD_OFFSET_M)),
+                        )
+                        last_pad = (pad_lat, pad_lon, yp_heading)
+                    pad_lat, pad_lon, yp_heading = last_pad
+
                     horiz_dist_m = _haversine_m(
                         float(target_pos["latitude"]), float(target_pos["longitude"]),
                         pad_lat, pad_lon,
                     )
-                    hover_clearance_m = float(settings.get("land_on_boat_hover_clearance_m", LAND_ON_BOAT_HOVER_CLEARANCE_M))
+                    yp_speed_mps = math.hypot(yp_vn_f, yp_ve_f)
                     descent_rate_ms = float(settings.get("land_on_boat_descent_rate_ms", LAND_ON_BOAT_DESCENT_RATE_MS))
+                    min_descent_rate_ms = min(
+                        descent_rate_ms,
+                        float(settings.get("land_on_boat_min_descent_rate_ms", LAND_ON_BOAT_MIN_DESCENT_RATE_MS)),
+                    )
                     alignment_radius_m = float(settings.get("land_on_boat_alignment_radius_m", LAND_ON_BOAT_ALIGNMENT_RADIUS_M))
-                    pad_hover_alt_m = float(yp_pos.get("altitude") or 0.0) + hover_clearance_m
                     vehicle_alt_m = float(target_pos.get("altitude") or 0.0)
 
-                    # Avoid an abrupt first altitude command; descend from the
-                    # current reported altitude toward the pad-relative target.
-                    if target_alt_m is None:
-                        target_alt_m = max(vehicle_alt_m, pad_hover_alt_m)
-
+                    # Descent is a constant rate, tapered (never below the minimum
+                    # rate) as horizontal error grows past the alignment radius.
+                    # Hysteresis: start at 1x radius, only fall back to a level
+                    # approach beyond 4x radius.
                     sink_rate_ms = 0.0
-                    if current_state == STATE_APPROACH and horiz_dist_m <= alignment_radius_m:
-                        current_state = STATE_DESCENT
-                        print(f"[LAND] Aligned with pad; descending to {hover_clearance_m:.2f}m hover on {vehicle_id}")
+                    if current_state == STATE_APPROACH:
+                        if horiz_dist_m <= alignment_radius_m and not yp_stale:
+                            current_state = STATE_DESCENT
+                            print(f"[LAND] Aligned with pad; starting descent on {vehicle_id}")
+                    elif horiz_dist_m > 4.0 * alignment_radius_m:
+                        current_state = STATE_APPROACH
+                        print(f"[LAND] Lost the pad ({horiz_dist_m:.1f} m); levelling off on {vehicle_id}")
+                    elif not yp_stale:
+                        taper = 1.0 - max(0.0, horiz_dist_m - alignment_radius_m) / (2.0 * alignment_radius_m)
+                        sink_rate_ms = max(min_descent_rate_ms, descent_rate_ms * taper)
 
-                    if current_state == STATE_DESCENT:
-                        target_alt_m = max(
-                            pad_hover_alt_m,
-                            target_alt_m - descent_rate_ms * period_s,
-                        )
-                        if target_alt_m <= pad_hover_alt_m:
-                            target_alt_m = pad_hover_alt_m
-                            current_state = STATE_HOVER
-                            print(f"[LAND] Hover clearance reached on {vehicle_id}; holding above pad")
-                        else:
-                            sink_rate_ms = descent_rate_ms
+                    # Legacy position-Z target, only read by bridges that have not
+                    # moved to velocity-only descent (the ArduCopter bridges ignore it).
+                    if legacy_alt_m is None or sink_rate_ms == 0.0:
+                        legacy_alt_m = vehicle_alt_m
+                    else:
+                        legacy_alt_m = max(legacy_alt_m - sink_rate_ms * period_s, vehicle_alt_m - 1.0)
 
-                    if current_state == STATE_HOVER:
-                        target_alt_m = pad_hover_alt_m
+                    now_s = time.monotonic()
+                    if now_s - last_status_log_s >= 1.0:
+                        last_status_log_s = now_s
+                        print(f"[LAND] {vehicle_id} state={current_state} pad_dist={horiz_dist_m:.2f}m (align<={alignment_radius_m:.1f}m) alt={vehicle_alt_m:.1f}m sink={sink_rate_ms:.2f}m/s pad_speed={yp_speed_mps:.1f}m/s")
 
                     step_command = {
                         "type": "land_on_boat_step",
                         "target": {
                             "latitude": pad_lat,
                             "longitude": pad_lon,
-                            "altitude": target_alt_m,
+                            "altitude": legacy_alt_m,
                         },
                         "heading": yp_heading,
-                        "velocity_north_ms": yp_speed_mps * math.cos(math.radians(yp_heading)),
-                        "velocity_east_ms": yp_speed_mps * math.sin(math.radians(yp_heading)),
+                        "velocity_north_ms": yp_vn_f,
+                        "velocity_east_ms": yp_ve_f,
                         "sink_rate_ms": sink_rate_ms,
                         # Let the bridge disarm the instant its own onboard
-                        # landing detector confirms ground contact.
+                        # landing detector confirms ground contact (or, as a
+                        # backup, when commanded descent stalls near the ground).
                         "auto_disarm": bool(settings.get("land_on_boat_auto_disarm", LAND_ON_BOAT_AUTO_DISARM)),
                         "touchdown_dwell_s": float(settings.get("land_on_boat_touchdown_dwell_s", LAND_ON_BOAT_TOUCHDOWN_DWELL_S)),
+                        "touchdown_backup_max_alt_m": float(settings.get("land_on_boat_backup_max_alt_m", LAND_ON_BOAT_BACKUP_MAX_ALT_M)),
+                        "touchdown_stall_timeout_s": float(settings.get("land_on_boat_stall_timeout_s", LAND_ON_BOAT_STALL_TIMEOUT_S)),
                     }
 
             if step_command is not None:
@@ -3231,8 +3761,31 @@ async def broadcast_ui(payload: dict[str, Any]) -> None:
             stale.append(websocket)
     for websocket in stale:
         ui_connections.discard(websocket)
+    if api_connections:
+        await _broadcast_api(payload)
 
 
+async def _broadcast_api(payload: dict[str, Any]) -> None:
+    """Forward state updates, acks and removals from the UI event stream to subscribed API clients."""
+    op = payload.get("op")
+    if op == "vehicle_update":
+        vehicle_id = str((payload.get("vehicle") or {}).get("vehicle_id") or "")
+        message = {"op": "state", "vehicle": api_vehicle_state(payload["vehicle"])}
+    elif op in ("command_ack", "vehicle_removed"):
+        vehicle_id = str(payload.get("vehicle_id") or "")
+        message = {key: value for key, value in payload.items()}
+    else:
+        return
+    stale: list[WebSocket] = []
+    for websocket, wanted in list(api_connections.items()):
+        if wanted is not None and vehicle_id not in wanted:
+            continue
+        try:
+            await websocket.send_json(message)
+        except Exception:
+            stale.append(websocket)
+    for websocket in stale:
+        api_connections.pop(websocket, None)
 async def broadcast_ros(topic: str, msg: dict[str, Any], msg_type: str) -> None:
     """Publish a message to rosbridge clients subscribed to its topic (or \"*\")."""
     stale: list[WebSocket] = []
@@ -3255,24 +3808,28 @@ def _do_influx_write(point: Any) -> None:
         print(f"Influx write failed: {exc}")
 
 
-def write_influx(payload: dict[str, Any]) -> None:
-    """Build an InfluxDB point from a message payload and enqueue it for writing."""
+def write_influx(
+    kind: str,
+    vehicle_id: str,
+    vehicle_type: str,
+    stamp: float,
+    fields: dict[str, Any],
+    throttle_key: Optional[str] = None,
+) -> None:
+    """Build an InfluxDB point (kind: telemetry|command|event) and enqueue it for writing."""
     if not write_api:
         return
-    if _is_heartbeat_payload(payload):
-        return
-    if not should_write_influx(payload):
+    if throttle_key and not should_write_influx(vehicle_id, throttle_key):
         return
     try:
         point = (
             Point("yp_messages")
-            .tag("vehicle_id", str(payload.get("vehicle_id", "unknown")))
-            .tag("vehicle_type", str(payload.get("vehicle_type", "unknown")))
-            .tag("topic", str(payload.get("topic", "unknown")))
-            .tag("msg_type", str(payload.get("type", "unknown")))
-            .time(int(float(payload.get("stamp") or time.time()) * 1_000_000_000))
+            .tag("vehicle_id", vehicle_id)
+            .tag("vehicle_type", vehicle_type)
+            .tag("kind", kind)
+            .time(int(float(stamp or time.time()) * 1_000_000_000))
         )
-        add_fields(point, payload.get("msg", {}))
+        add_fields(point, {k: v for k, v in fields.items() if v is not None})
     except Exception as exc:
         print(f"Influx point build failed: {exc}")
         return
@@ -3283,21 +3840,12 @@ def write_influx(payload: dict[str, Any]) -> None:
         pass  # drop under back-pressure rather than stall
 
 
-def _is_heartbeat_payload(payload: dict[str, Any]) -> bool:
-    """Return whether an incoming payload is a heartbeat message."""
-    message_type = str(payload.get("type", ""))
-    topic = str(payload.get("topic", ""))
-    return message_type.lower().endswith("heartbeat") or topic.lower().rstrip("/").endswith("/heartbeat")
-
-
-def should_write_influx(payload: dict[str, Any]) -> bool:
-    """Return whether this (vehicle, message type) pair is due for another Influx write."""
+def should_write_influx(vehicle_id: str, throttle_key: str) -> bool:
+    """Return whether this (vehicle, stream) pair is due for another Influx write."""
     max_hz = float(settings.get("influx_max_write_hz") or 0)
     if max_hz <= 0:
         return True
-    vehicle_id = str(payload.get("vehicle_id", "unknown"))
-    msg_type = str(payload.get("type", "unknown"))
-    key = (vehicle_id, msg_type)
+    key = (vehicle_id, throttle_key)
     now = time.time()
     last_write = last_influx_write_at.get(key)
     if last_write is not None and now - last_write < 1.0 / max_hz:
@@ -3354,20 +3902,6 @@ def add_fields(point: Point, value: Any, prefix: str = "") -> None:
             point.field(prefix or "value", text)
 
 
-def ros_publish_to_vehicle_message(payload: dict[str, Any]) -> dict[str, Any]:
-    """Convert a rosbridge publish payload into the internal vehicle-message shape."""
-    topic = str(payload.get("topic", ""))
-    vehicle_id = topic_vehicle_id(topic) or str(payload.get("vehicle_id") or "ros-vehicle")
-    return {
-        "vehicle_id": vehicle_id,
-        "vehicle_type": normalize_vehicle_type(payload.get("vehicle_type") or infer_vehicle_type(vehicle_id)),
-        "topic": topic,
-        "type": payload.get("type", "unknown"),
-        "stamp": time.time(),
-        "msg": payload.get("msg", {}),
-    }
-
-
 def public_vehicle(vehicle: dict[str, Any]) -> dict[str, Any]:
     """Return the client-facing snapshot of a vehicle, stripping private keys."""
     # Exclude private/internal keys (prefixed with "_") from the public representation.
@@ -3384,18 +3918,10 @@ def public_vehicle(vehicle: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
-def topic_vehicle_id(topic: str) -> Optional[str]:
-    """Extract the vehicle id from a \"/vehicles/{id}/...\" topic string."""
-    parts = [part for part in topic.split("/") if part]
-    if len(parts) >= 2 and parts[0] == "vehicles":
-        return parts[1]
-    return None
-
-
 def infer_vehicle_type(vehicle_id: str) -> str:
     """Guess a vehicle's type from a keyword substring in its id, defaulting to \"uav\"."""
     lower = vehicle_id.lower()
-    for candidate in ("uav", "usv", "ugv", "uuv", "yp"):
+    for candidate in ("uavf", "uav", "usv", "ugv", "uuv", "yp"):
         if candidate in lower:
             return candidate
     return "uav"
@@ -3404,100 +3930,7 @@ def infer_vehicle_type(vehicle_id: str) -> str:
 def normalize_vehicle_type(value: Any) -> str:
     """Coerce a value to a known vehicle type string, defaulting to \"uav\"."""
     text = str(value or "uav").lower()
-    return text if text in {"uav", "usv", "ugv", "uuv", "yp"} else "uav"
-
-
-def extract_navsatfix(topic: str, msg_type: str, msg: Any) -> Optional[dict[str, float]]:
-    """Extract lat/lon/alt from a NavSatFix-shaped message, or None if not applicable."""
-    if not isinstance(msg, dict):
-        return None
-    if "NavSatFix" not in msg_type and not topic.endswith("navsatfix"):
-        return None
-    if "latitude" not in msg or "longitude" not in msg:
-        return None
-    return {
-        "latitude": float(msg["latitude"]),
-        "longitude": float(msg["longitude"]),
-        "altitude": float(msg.get("altitude", 0.0)),
-    }
-
-
-def extract_pose(topic: str, msg_type: str, msg: Any) -> Optional[dict[str, Any]]:
-    """Extract position/orientation/yaw from a Pose-shaped message, or None if not applicable."""
-    if not isinstance(msg, dict):
-        return None
-    if "Pose" not in msg_type and not topic.endswith("pose"):
-        return None
-    orientation = msg.get("orientation", {})
-    yaw_deg = quaternion_to_yaw_deg(orientation) if isinstance(orientation, dict) else None
-    return {"position": msg.get("position", {}), "orientation": orientation, "yaw_deg": yaw_deg}
-
-
-def extract_battery(topic: str, msg_type: str, msg: Any) -> Optional[dict[str, Any]]:
-    """Extract percentage/voltage/current from a BatteryState-shaped message, or None if not applicable."""
-    if not isinstance(msg, dict):
-        return None
-    if "BatteryState" not in msg_type and not topic.endswith("battery"):
-        return None
-    return {
-        "percentage": msg.get("percentage"),
-        "voltage": msg.get("voltage"),
-        "current": msg.get("current"),
-    }
-
-
-# MAV_GPS_FIX_TYPE labels, used to surface RTK correction quality to the UI.
-GPS_FIX_TYPE_LABELS = {
-    0: "No GPS",
-    1: "No Fix",
-    2: "2D Fix",
-    3: "3D Fix",
-    4: "DGPS",
-    5: "RTK Float",
-    6: "RTK Fixed",
-    7: "Static",
-    8: "PPP",
-}
-
-
-def _gps_raw_int_to_dict(msg: Any, source: str = "GPS_RAW_INT") -> dict[str, Any]:
-    """Convert a pymavlink GPS_RAW_INT/GPS2_RAW message into a plain dictionary."""
-    fix_type = int(getattr(msg, "fix_type", 0))
-    eph = getattr(msg, "eph", 65535)
-    epv = getattr(msg, "epv", 65535)
-    satellites_visible = int(getattr(msg, "satellites_visible", 255))
-    # h_acc/v_acc (mm) are more precise than eph/epv (cm) and present on most modern dialects.
-    h_acc = getattr(msg, "h_acc", None)
-    v_acc = getattr(msg, "v_acc", None)
-    horizontal_accuracy_m = (h_acc / 1000.0) if h_acc else ((eph / 100.0) if eph != 65535 else None)
-    vertical_accuracy_m = (v_acc / 1000.0) if v_acc else ((epv / 100.0) if epv != 65535 else None)
-    return {
-        "source": source,
-        "fix_type": fix_type,
-        "fix_type_label": GPS_FIX_TYPE_LABELS.get(fix_type, "Unknown"),
-        "satellites_visible": satellites_visible if satellites_visible != 255 else None,
-        "horizontal_accuracy_m": horizontal_accuracy_m,
-        "vertical_accuracy_m": vertical_accuracy_m,
-    }
-
-
-def extract_gps_fix(topic: str, msg_type: str, msg: Any) -> Optional[dict[str, Any]]:
-    """Extract fix type/accuracy from a GPS_RAW_INT-shaped message, or None if not applicable."""
-    if not isinstance(msg, dict):
-        return None
-    if "GPS_RAW_INT" not in msg_type and "GPS2_RAW" not in msg_type and not topic.endswith("gps_fix"):
-        return None
-    return dict(msg)
-
-
-
-def extract_heading(msg: Any) -> Optional[float]:
-    """Extract a normalized 0-360 degree heading from a message, or None if absent."""
-    if not isinstance(msg, dict):
-        return None
-    if "heading" in msg:
-        return float(msg["heading"]) % 360
-    return None
+    return text if text in {"uav", "uavf", "usv", "ugv", "uuv", "yp"} else "uav"
 
 
 def quaternion_to_yaw_deg(q: dict[str, Any]) -> Optional[float]:

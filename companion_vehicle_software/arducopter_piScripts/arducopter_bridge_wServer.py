@@ -22,6 +22,21 @@ from yp_common.geometry import (
     distance_m as _distance_m,
     north_east_delta_m as _north_east_delta_m,
 )
+from yp_common.landing import LandStepController
+from yp_common.telemetry import (
+    BEHAVIOR_ABSOLUTE_MISSION,
+    BEHAVIOR_IDLE,
+    BEHAVIOR_MOB_SEARCH,
+    BEHAVIOR_SEARCH_GRID,
+    BEHAVIOR_SHIP_RELATIVE,
+    BEHAVIOR_TAKEOFF,
+    EVENT_LAND_ON_BOAT_TOUCHDOWN,
+    BehaviorTracker,
+    behavior_for_command,
+    build_event,
+    build_telemetry,
+    gps_block_from_mavlink,
+)
 
 CONFIG_PATH = Path("config.json")
 
@@ -64,6 +79,7 @@ system_status = {
     "ws_connected": False,
     "ws_status": "Connecting...",
     "flight_mode": "UNKNOWN",
+    "behavior": BEHAVIOR_IDLE,
     "gps_status": "No Fix",
     "satellites": 0,
     "last_hb_time": 0,
@@ -80,6 +96,7 @@ SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
 
 _sar_mission_lock = threading.Lock()
+behavior_tracker = BehaviorTracker(on_change=lambda behavior: system_status.__setitem__("behavior", behavior))
 _sar_stop_event = threading.Event()
 _sar_telemetry_lock = threading.Lock()
 _sar_latest_nav = {"lat": None, "lon": None, "alt": None, "heading": None, "stamp": 0.0}
@@ -96,11 +113,8 @@ _ship_relative_thread: threading.Thread | None = None
 _ship_relative_stop_event: threading.Event | None = None
 _last_rtb_step_time = 0.0
 _rtb_guided_forced = False
-_last_land_step_time = 0.0
-_land_step_guided_forced = False
+_land_controller = LandStepController()
 _landed_state = 0  # MAV_LANDED_STATE_UNDEFINED until EXTENDED_SYS_STATE arrives
-_land_touchdown_since: float | None = None
-_land_touchdown_sent = False
 
 # --- FLIGHT LOG DOWNLOAD ---
 LOG_DIR = Path(os.getenv("LOG_DOWNLOAD_DIR", "flight_logs"))
@@ -169,6 +183,10 @@ HTML_TEMPLATE = """
                 <div class="diag-value" id="flight_mode" style="color: #38bdf8;">UNKNOWN</div>
             </div>
             <div class="diag-item">
+                <div class="diag-label">Behavior</div>
+                <div class="diag-value" id="behavior" style="color: #a78bfa;">idle</div>
+            </div>
+            <div class="diag-item">
                 <div class="diag-label">GPS Status</div>
                 <div class="diag-value" id="gps_status" style="color: #f59e0b;">No Fix</div>
             </div>
@@ -206,14 +224,16 @@ HTML_TEMPLATE = """
         <button type="submit">Save & Restart Telemetry Stream</button>
     </form>
 
-    <h2>Flight Logs</h2>
-    <div class="diag-card">
+    
+    <!-- h2>Flight Logs</h2 -->
+    <!-- div class="diag-card">
         <div class="log-row">
             <select id="log_select"><option value="">Loading...</option></select>
             <button type="button" onclick="downloadSelectedLog()">Download</button>
         </div>
         <div id="log_empty" class="log-empty" style="display: none; margin-top: 10px;">No flight logs found on this device yet. Logs auto-download here when the vehicle disarms.</div>
-    </div>
+    </div -->
+
 
     <script>
         function toggleCustomUrl() {{
@@ -243,6 +263,7 @@ HTML_TEMPLATE = """
                 wsElem.className = 'badge ' + (data.ws_connected ? 'badge-online' : 'badge-offline');
 
                 document.getElementById('flight_mode').innerText = data.flight_mode;
+                document.getElementById('behavior').innerText = data.behavior.replace(/_/g, ' ');
                 
                 const gpsText = data.gps_status + (data.satellites > 0 ? ` (${{data.satellites}} Sats)` : '');
                 document.getElementById('gps_status').innerText = gpsText;
@@ -257,7 +278,7 @@ HTML_TEMPLATE = """
             return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
         }}
 
-        async function fetchLogs() {{
+        /* async function fetchLogs() {{
             try {{
                 const res = await fetch('/api/logs');
                 const logs = await res.json();
@@ -281,15 +302,17 @@ HTML_TEMPLATE = """
                 if (logs.some(log => log.name === previous)) select.value = previous;
             }} catch (e) {{ console.error("Failed fetching logs", e); }}
         }}
+        */
 
-        function downloadSelectedLog() {{
+        /* function downloadSelectedLog() {{
             const select = document.getElementById('log_select');
             if (!select.value) return;
             window.location.href = '/logs/' + encodeURIComponent(select.value);
         }}
+        */
 
-        setInterval(fetchLogs, 5000);
-        fetchLogs();
+        // setInterval(fetchLogs, 5000);
+        // fetchLogs();
     </script>
 </body>
 </html>
@@ -381,49 +404,6 @@ async def start_web_server():
 def get_gps_fix_label(fix_type: int) -> str:
     fix_map = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
     return fix_map.get(fix_type, f"Fix {fix_type}")
-
-def create_gps_fix_message(vehicle_id: str, msg) -> dict:
-    eph = getattr(msg, "eph", 65535)
-    epv = getattr(msg, "epv", 65535)
-    h_acc = getattr(msg, "h_acc", None)
-    v_acc = getattr(msg, "v_acc", None)
-    fix_type = getattr(msg, "fix_type", 0)
-    satellites_visible = getattr(msg, "satellites_visible", 255)
-    return {
-        "vehicle_id": vehicle_id,
-        "vehicle_type": VEHICLE_TYPE,
-        "topic": f"/vehicles/{vehicle_id}/gps_fix",
-        "type": "mavlink/GPS_RAW_INT",
-        "stamp": time.time(),
-        "msg": {
-            "fix_type": fix_type,
-            "fix_type_label": get_gps_fix_label(fix_type),
-            "satellites_visible": satellites_visible if satellites_visible != 255 else None,
-            "horizontal_accuracy_m": (h_acc / 1000.0) if h_acc else ((eph / 100.0) if eph != 65535 else None),
-            "vertical_accuracy_m": (v_acc / 1000.0) if v_acc else ((epv / 100.0) if epv != 65535 else None),
-        },
-    }
-
-def create_navsatfix_message(vehicle_id: str, lat: float, lon: float, alt: float, heading: float | None = None) -> dict:
-    now = time.time()
-    sec = int(now)
-    nanosec = int((now - sec) * 1e9)
-    payload = {
-        "vehicle_id": vehicle_id,
-        "vehicle_type": VEHICLE_TYPE,
-        "topic": f"/vehicles/{vehicle_id}/navsatfix",
-        "type": "sensor_msgs/msg/NavSatFix",
-        "stamp": now,
-        "msg": {
-            "header": {"stamp": {"sec": sec, "nanosec": nanosec}, "frame_id": "map"},
-            "status": {"status": 0, "service": 1},
-            "latitude": lat, "longitude": lon, "altitude": alt,
-            "position_covariance": [0.0] * 9, "position_covariance_type": 0,
-        },
-    }
-    if heading is not None:
-        payload["msg"]["heading"] = heading
-    return payload
 
 def create_video_stream_message(vehicle_id: str, webrtc_ip: str) -> dict:
     return {
@@ -568,9 +548,11 @@ def _run_ship_relative_mission(master, ship_vehicle_id: str, local_waypoints: li
                     print(f"[INFO] Waypoint {index} reached, proceeding to next waypoint.", flush=True)
                     break
             else:
-                print(f"[INFO] Waypoint {index} not reached, current distance to target: {_distance_m(float(vehicle_state["lat"]), float(vehicle_state["lon"]), target_lat, target_lon):.2f} m, {alt_condition_met}", flush=True)
+                dist_to_target_m = _distance_m(float(vehicle_state["lat"]), float(vehicle_state["lon"]), target_lat, target_lon)
+                print(f"[INFO] Waypoint {index} not reached, current distance to target: {dist_to_target_m:.2f} m, {alt_condition_met}", flush=True)
             time.sleep(update_period_s)
         if stop_event.is_set(): return
+    behavior_tracker.finish(BEHAVIOR_SHIP_RELATIVE)
 
 def goto_waypoint(master, target_lat, target_lon, target_alt, timeout=30, force_guided=True):
     if VEHICLE_TYPE in ["usv", "ugv"]: target_alt = 0.0
@@ -623,77 +605,15 @@ def follow_yp_velocity(master, command_data: dict) -> None:
     master.mav.set_position_target_global_int_send(0, master.target_system, master.target_component, mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, 0b100111000000, int(float(lat) * 1e7), int(float(lon) * 1e7), float(target.get("altitude") or 0.0), float(command_data.get("velocity_north_ms") or 0.0), float(command_data.get("velocity_east_ms") or 0.0), 0.0, 0, 0, 0, math.radians(float(command_data.get("heading") or 0.0)), 0.0)
 
 def execute_land_step(master, command_data: dict) -> bool:
-    """Stream a moving pad target, including descent or hover velocity.
+    """Stream a velocity-only landing command (pad tracking + constant sink rate).
 
-    Returns True once ArduCopter's own onboard landing detector
-    (EXTENDED_SYS_STATE.landed_state) confirms real ground contact and this
-    call has disarmed the vehicle -- independent of any preset altitude.
+    Returns True once this call has disarmed the vehicle, either on
+    EXTENDED_SYS_STATE.landed_state == ON_GROUND or on the stalled-descent backup.
     """
-    global _last_land_step_time, _land_step_guided_forced, _land_touchdown_since, _land_touchdown_sent
-    target = command_data.get("target", {})
-    lat = target.get("latitude")
-    lon = target.get("longitude")
-    alt = target.get("altitude")
-
-    if None in (lat, lon, alt):
-        return False
-
-    vn = float(command_data.get("velocity_north_ms", 0.0))
-    ve = float(command_data.get("velocity_east_ms", 0.0))
-    vd = float(command_data.get("sink_rate_ms", 0.0))  # Positive = downward velocity
-    yaw_rad = math.radians(float(command_data.get("heading", 0.0)))
-
-    # A gap in steps means the sequence just (re)started, so force GUIDED once
-    # and reset touchdown tracking for the new attempt. While steps are
-    # continuous, never force the mode back -- if the safety pilot switches
-    # modes to take control, respect it and stop guiding.
-    now = time.monotonic()
-    if now - _last_land_step_time > 1.0:
-        _land_step_guided_forced = False
-        _land_touchdown_since = None
-        _land_touchdown_sent = False
-    _last_land_step_time = now
-
-    # Real ground contact, reported by ArduCopter's own IMU/throttle-based
-    # landing detector -- not a preset altitude the boat deck may not match.
-    if _landed_state == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND:
-        if _land_touchdown_since is None:
-            _land_touchdown_since = now
-        if bool(command_data.get("auto_disarm", True)) and not _land_touchdown_sent:
-            dwell_s = float(command_data.get("touchdown_dwell_s", 1.5))
-            if now - _land_touchdown_since >= dwell_s:
-                master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 21196, 0, 0, 0, 0, 0)
-                _land_touchdown_sent = True
-                print("[LAND] Onboard landing detector confirms touchdown; disarmed.")
-                return True
-        return False
-    _land_touchdown_since = None
-
-    try:
-        if not _land_step_guided_forced:
-            master.set_mode("GUIDED")
-            _land_step_guided_forced = True
-        elif master.flightmode != "GUIDED":
-            print("[LAND] Safety pilot has taken control; halting land-on-boat guidance")
-            return False
-    except Exception:
-        pass
-
-    # Send position + velocity + yaw, while ignoring acceleration and yaw rate.
-    master.mav.set_position_target_global_int_send(
-        0,                                                  # time_boot_ms
-        master.target_system,
-        master.target_component,
-        mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-        0b100111000000,
-        int(float(lat) * 1e7),
-        int(float(lon) * 1e7),
-        float(alt),
-        vn, ve, vd,                                         # Velocity North, East, Down (m/s)
-        0, 0, 0,                                            # Acceleration
-        yaw_rad, 0                                          # Yaw angle
-    )
-    return False
+    state = _snapshot_vehicle_state()
+    fresh = state.get("lat") is not None and time.time() - float(state.get("stamp") or 0.0) < 1.0
+    position = (float(state["lat"]), float(state["lon"]), float(state["alt"])) if fresh else None
+    return _land_controller.step(master, command_data, _landed_state, position)
 
 
 def disarm_vehicle(master) -> None:
@@ -715,6 +635,7 @@ def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m
         try:
             sar_missions.execute_search_grid_streaming(master, lat, lon, grid_size_m, swath_m, altitude_m, include_takeoff=SAR_INCLUDE_TAKEOFF, takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS, arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry)
         except Exception as exc: pass
+        finally: behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
 
 def _run_mob_search(master, track_points: list, corridor_half_width_m: float, swath_m: float, altitude_m: float, takeoff_altitude_m: float, climb_speed_ms: float) -> None:
     if VEHICLE_TYPE in ["usv", "ugv"]: altitude_m, takeoff_altitude_m = 0.0, 0.0
@@ -723,20 +644,30 @@ def _run_mob_search(master, track_points: list, corridor_half_width_m: float, sw
         try:
             sar_missions.execute_mob_search_streaming(master, track_points, corridor_half_width_m=corridor_half_width_m, swath_m=swath_m, altitude_m=altitude_m, takeoff_altitude_m=takeoff_altitude_m, climb_speed_ms=climb_speed_ms, include_takeoff=SAR_INCLUDE_TAKEOFF, arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry)
         except Exception as exc: pass
+        finally: behavior_tracker.finish(BEHAVIOR_MOB_SEARCH)
 
 def _run_takeoff(master, altitude_m: float) -> None:
-    with _sar_mission_lock:
-        try:
+    try:
+        with _sar_mission_lock:
             sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
             time.sleep(0.3)
             if not sar_missions.arm_vehicle(master):
                 print("[MISSION] Takeoff arm failed")
+                behavior_tracker.finish(BEHAVIOR_TAKEOFF)
                 return
             time.sleep(0.3)
             master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, float("nan"), 0, 0, altitude_m)
             print(f"[MISSION] Takeoff command sent to {altitude_m}m")
-        except Exception as exc:
-            print(f"[MISSION] takeoff error: {exc}")
+        deadline = time.time() + 60.0
+        while time.time() < deadline and behavior_tracker.get() == BEHAVIOR_TAKEOFF:
+            alt = _snapshot_vehicle_state().get("alt")
+            if alt is not None and alt >= altitude_m - 1.0:
+                break
+            time.sleep(0.5)
+        behavior_tracker.finish(BEHAVIOR_TAKEOFF)
+    except Exception as exc:
+        print(f"[MISSION] takeoff error: {exc}")
+        behavior_tracker.finish(BEHAVIOR_TAKEOFF)
 
 def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guided_on_complete: bool) -> None:
     with _sar_mission_lock:
@@ -749,73 +680,86 @@ def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guide
             )
             if not mission_items:
                 print("[MISSION] mission_plan has no valid waypoints.")
+                behavior_tracker.finish(BEHAVIOR_ABSOLUTE_MISSION)
                 return
 
-            if not sar_missions.upload_mission(master, mission_items): return
+            if not sar_missions.upload_mission(master, mission_items):
+                behavior_tracker.finish(BEHAVIOR_ABSOLUTE_MISSION)
+                return
             if auto_arm_start:
-                # Arm in GUIDED first: ArduPilot refuses to arm from a disarmed AUTO mode.
-                sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
-                time.sleep(0.2)
-                sar_missions.arm_vehicle(master)
-                time.sleep(0.2)
-                sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
-                time.sleep(0.2)
-                sar_missions.start_mission(master)
-        except Exception as exc: pass
-
-
-def _download_latest_dataflash_log(master, vehicle_id: str) -> None:
-    """Fetch the flight controller's most recently closed dataflash log over MAVLink.
-
-    Runs in a background thread, holding _sar_mission_lock so the telemetry
-    loop pauses its own reads of `master` for the (slow, chunked) duration of
-    the download.
-    """
-    with _sar_mission_lock:
-        try:
-            master.mav.log_request_list_send(master.target_system, master.target_component, 0, 0xFFFF)
-            log_id = None
-            log_size = None
-            deadline = time.time() + LOG_REQUEST_TIMEOUT_S
-            while time.time() < deadline:
-                entry = master.recv_match(type="LOG_ENTRY", blocking=True, timeout=1.0)
-                if entry is None:
-                    continue
-                if entry.num_logs == 0 or entry.last_log_num == 0:
-                    break
-                if entry.id == entry.last_log_num:
-                    log_id, log_size = entry.id, entry.size
-                    break
-
-            if not log_id or not log_size:
-                print(f"[LOG] No dataflash log available on {vehicle_id} to auto-download.")
-                return
-
-            data = bytearray(log_size)
-            offset = 0
-            retries = 0
-            while offset < log_size:
-                count = min(LOG_CHUNK_BYTES, log_size - offset)
-                master.mav.log_request_data_send(master.target_system, master.target_component, log_id, offset, count)
-                chunk = master.recv_match(type="LOG_DATA", blocking=True, timeout=2.0)
-                if chunk is None or chunk.id != log_id or chunk.ofs != offset:
-                    retries += 1
-                    if retries > LOG_CHUNK_MAX_RETRIES:
-                        print(f"[LOG] Auto-download of log {log_id} for {vehicle_id} timed out at offset {offset}/{log_size}")
-                        return
-                    continue
-                retries = 0
-                chunk_len = min(chunk.count, log_size - offset)
-                data[offset:offset + chunk_len] = bytes(chunk.data[:chunk_len])
-                offset += chunk_len
-
-            master.mav.log_request_end_send(master.target_system, master.target_component)
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            filename = f"{vehicle_id}_log{log_id}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.bin"
-            (LOG_DIR / filename).write_bytes(bytes(data))
-            print(f"[LOG] Auto-downloaded flight log on disarm: {filename} ({log_size} bytes)")
+                # 1. If already flying/armed, just switch to AUTO and start mission
+                if _armed_state:
+                    print("[MISSION] Vehicle is already armed/flying. Switching to AUTO...")
+                    sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
+                    time.sleep(0.2)
+                    sar_missions.start_mission(master)
+                # 2. If on the ground (disarmed), arm in GUIDED first, then switch to AUTO
+                else:
+                    print("[MISSION] Vehicle disarmed on ground. Arming in GUIDED mode...")
+                    sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
+                    time.sleep(0.3)
+                    sar_missions.arm_vehicle(master)
+                    time.sleep(0.3)
+                    sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
+                    time.sleep(0.3)
+                    sar_missions.start_mission(master)
         except Exception as exc:
-            print(f"[LOG] Auto-download failed for {vehicle_id}: {exc}")
+            print(f"[MISSION] Error executing mission plan: {exc}")
+            behavior_tracker.finish(BEHAVIOR_ABSOLUTE_MISSION)
+
+
+# def _download_latest_dataflash_log(master, vehicle_id: str) -> None:
+#     """Fetch the flight controller's most recently closed dataflash log over MAVLink.
+
+#     Runs in a background thread, holding _sar_mission_lock so the telemetry
+#     loop pauses its own reads of `master` for the (slow, chunked) duration of
+#     the download.
+#     """
+#     with _sar_mission_lock:
+#         try:
+#             master.mav.log_request_list_send(master.target_system, master.target_component, 0, 0xFFFF)
+#             log_id = None
+#             log_size = None
+#             deadline = time.time() + LOG_REQUEST_TIMEOUT_S
+#             while time.time() < deadline:
+#                 entry = master.recv_match(type="LOG_ENTRY", blocking=True, timeout=1.0)
+#                 if entry is None:
+#                     continue
+#                 if entry.num_logs == 0 or entry.last_log_num == 0:
+#                     break
+#                 if entry.id == entry.last_log_num:
+#                     log_id, log_size = entry.id, entry.size
+#                     break
+
+#             if not log_id or not log_size:
+#                 print(f"[LOG] No dataflash log available on {vehicle_id} to auto-download.")
+#                 return
+
+#             data = bytearray(log_size)
+#             offset = 0
+#             retries = 0
+#             while offset < log_size:
+#                 count = min(LOG_CHUNK_BYTES, log_size - offset)
+#                 master.mav.log_request_data_send(master.target_system, master.target_component, log_id, offset, count)
+#                 chunk = master.recv_match(type="LOG_DATA", blocking=True, timeout=2.0)
+#                 if chunk is None or chunk.id != log_id or chunk.ofs != offset:
+#                     retries += 1
+#                     if retries > LOG_CHUNK_MAX_RETRIES:
+#                         print(f"[LOG] Auto-download of log {log_id} for {vehicle_id} timed out at offset {offset}/{log_size}")
+#                         return
+#                     continue
+#                 retries = 0
+#                 chunk_len = min(chunk.count, log_size - offset)
+#                 data[offset:offset + chunk_len] = bytes(chunk.data[:chunk_len])
+#                 offset += chunk_len
+
+#             master.mav.log_request_end_send(master.target_system, master.target_component)
+#             LOG_DIR.mkdir(parents=True, exist_ok=True)
+#             filename = f"{vehicle_id}_log{log_id}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.bin"
+#             (LOG_DIR / filename).write_bytes(bytes(data))
+#             print(f"[LOG] Auto-downloaded flight log on disarm: {filename} ({log_size} bytes)")
+#         except Exception as exc:
+#             print(f"[LOG] Auto-download failed for {vehicle_id}: {exc}")
 
 
 # --- MAIN TELEMETRY LOOP ---
@@ -877,7 +821,7 @@ async def telemetry_loop(current_config: dict) -> None:
                     # Try to connect with a short 2-second timeout so it doesn't block MAVLink reading
                     ws = await asyncio.wait_for(
                         websockets.connect(f"{server_ws_url.rstrip('/')}/{vehicle_id}", ping_interval=10, ping_timeout=10),
-                        timeout=2.0
+                        timeout=10.0
                     )
                     system_status["ws_connected"] = True
                     system_status["ws_status"] = "Connected"
@@ -885,6 +829,7 @@ async def telemetry_loop(current_config: dict) -> None:
                 except Exception as e:
                     system_status["ws_connected"] = False
                     system_status["ws_status"] = "Server Offline (Retrying)"
+                    print(f"[WS] Connect to {server_ws_url} failed: {type(e).__name__}: {e}", flush=True)
                     ws = None
 
             # --- 2. Read WebSocket Commands ---
@@ -897,19 +842,18 @@ async def telemetry_loop(current_config: dict) -> None:
                             command_data = server_msg.get("command", {})
                             cmd_type = command_data.get("type")
 
-                            if cmd_type != "ship_relative_trajectory":
+                            if cmd_type not in ("ship_relative_trajectory", "rtcm_data"):
                                 _stop_ship_relative_mission()
+
+                            if cmd_type != "rtcm_data":
+                                behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
 
                             if cmd_type == "rtb_follow":
                                 follow_yp_velocity(master, command_data)
                             elif cmd_type == "land_on_boat_step":
                                 if execute_land_step(master, command_data):
-                                    await ws.send(json.dumps({
-                                        "vehicle_id": vehicle_id,
-                                        "type": "yp_ground_station/LandOnBoatTouchdown",
-                                        "msg": {"landed": True},
-                                        "stamp": time.time(),
-                                    }))
+                                    behavior_tracker.set(BEHAVIOR_IDLE)
+                                    await ws.send(json.dumps(build_event(vehicle_id, VEHICLE_TYPE, EVENT_LAND_ON_BOAT_TOUCHDOWN)))
                             elif cmd_type == "waypoint" and None not in (command_data.get("target", {}).get("latitude"), command_data.get("target", {}).get("longitude"), command_data.get("target", {}).get("altitude")):
                                 goto_waypoint(master, command_data["target"]["latitude"], command_data["target"]["longitude"], command_data["target"]["altitude"], force_guided=(True if server_msg.get("source") != "rtb_follow" else _rtb_waypoint_should_force_guided()))
                             elif cmd_type == "search_grid" and None not in (command_data.get("lat"), command_data.get("lon")):
@@ -966,19 +910,23 @@ async def telemetry_loop(current_config: dict) -> None:
                 if msg_type == "HEARTBEAT":
                     system_status["last_hb_time"] = now
                     armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                    if _armed_state and not armed:
-                        print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
-                        threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
+                    # if _armed_state and not armed:
+                    #     print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
+                    #     threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
                     _armed_state = armed
                     try:
                         system_status["flight_mode"] = master.flightmode
                     except Exception: pass
+                    if not armed:
+                        behavior_tracker.set(BEHAVIOR_IDLE)
+                    else:
+                        behavior_tracker.observe_mode(system_status["flight_mode"])
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
                     system_status["gps_status"] = get_gps_fix_label(getattr(msg, "fix_type", 0))
                     system_status["satellites"] = getattr(msg, "satellites_visible", 0)
                     if ws is not None:
                         try:
-                            await ws.send(json.dumps(create_gps_fix_message(vehicle_id, msg)))
+                            await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, autopilot="ardupilot", behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
                         except Exception: pass
                     if now - system_status["last_gps_fix_forwarded_at"] >= 10.0:
                         system_status["last_gps_fix_forwarded_at"] = now
@@ -999,7 +947,8 @@ async def telemetry_loop(current_config: dict) -> None:
             if ws is not None:
                 try:
                     if telemetry_sample is not None and (now - last_send_time) >= (1.0 / send_hz):
-                        await ws.send(json.dumps(create_navsatfix_message(vehicle_id, *telemetry_sample)))
+                        lat, lon, alt, heading = telemetry_sample
+                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state)))
                         last_send_time = now
 
                     if now - last_video_send_time >= 60.0:
@@ -1047,6 +996,11 @@ async def main():
         print("Settings updated via web UI! Terminating connections to reconnect...")
         telemetry_task.cancel()
         ship_task.cancel()
+        # Allow some time for tasks to cancel gracefully
+        try:
+            await asyncio.gather(telemetry_task, ship_task)
+        except asyncio.CancelledError:
+            pass
 
 if __name__ == "__main__":
     try:

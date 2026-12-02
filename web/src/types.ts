@@ -7,12 +7,6 @@ export interface Position {
   stamp?: number;
 }
 
-export interface VehicleMessage {
-  type: string;
-  stamp: number;
-  msg: Record<string, unknown>;
-}
-
 export interface RelativeWaypoint {
   x: number;
   y: number;
@@ -23,6 +17,7 @@ export interface RelativeWaypoint {
 
 export interface Vehicle {
   marker_color?: string;
+  iconColor?: string;
   vehicle_id: string;
   vehicle_type: VehicleType;
   connected: boolean;
@@ -54,11 +49,14 @@ export interface Vehicle {
     vertical_accuracy_m?: number | null;
     stamp?: number;
   };
-  messages: Record<string, VehicleMessage>;
+  behavior?: string;
+  mode?: string;
+  armed?: boolean;
+  autopilot?: "ardupilot" | "px4";
 }
 
 export interface Command {
-  type: "rtb" | "waypoint" | "trajectory" | "search_grid" | "ship_relative_trajectory" | "cancel_sar" | "clear_sar_pattern" | "mission_plan" | "set_mode" | "land_on_boat" | "arm" | "disarm" | "takeoff";
+  type: "rtb" | "waypoint" | "trajectory" | "search_grid" | "mob" | "ship_relative_trajectory" | "cancel_sar" | "clear_sar_pattern" | "mission_plan" | "set_mode" | "land_on_boat" | "arm" | "disarm" | "takeoff";
   target?: {
     latitude: number;
     longitude: number;

@@ -26,7 +26,6 @@ services:
     build:
       context: .
       dockerfile: services/server/Dockerfile
-      network: host
     extra_hosts:
       # Docker Desktop (Mac/Windows) resolves this automatically; plain Linux
       # Docker Engine needs it mapped explicitly to reach the host machine
@@ -43,6 +42,8 @@ services:
       INFLUX_BUCKET: telemetry
       INFLUX_TOKEN: yp-dev-token
       AUTH_DB_PATH: /data/auth/auth.db
+      VOSK_MODEL_PATH: /data/vosk_models/vosk-model-small-en-us-0.15
+      PIPER_MODEL_PATH: /data/voice_models/en_US-lessac-medium.onnx
       TILE_DIR: /data/tiles
       TILE_CACHE_DIR: /data/tile-cache
       OSM_TILE_URL: https://tile.openstreetmap.org/{z}/{x}/{y}.png
@@ -75,6 +76,8 @@ services:
       - ./data/tile-cache:/data/tile-cache
       - ./data/yolo_models:/data/yolo_models
       - ./data/logs:/data/logs
+      - ./data/vosk_models:/data/vosk_models:ro
+      - ./data/piper_voice:/data/voice_models:ro
     depends_on:
       influxdb:
         condition: service_healthy
@@ -106,17 +109,29 @@ services:
   web:
     build:
       context: ./web
-      network: host
     ports:
       - "8080:80"
     depends_on:
       yp-server:
         condition: service_healthy
 
+  https-proxy:
+    image: caddy:2-alpine
+    ports:
+      - "${HTTPS_PORT:-8443}:443"
+    environment:
+      YP_HOST: ${YP_HOST:-yp.test}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+
   yp-gps:
     build:
-      context: ./services/yp_gps
-      network: host
+      context: .
+      dockerfile: services/yp_gps/Dockerfile
     environment:
       SERVER_WS_URL: ws://yp-server:8000/ws/vehicle
       GPS_MODE: sim
@@ -141,7 +156,6 @@ services:
   # yolo-detector:
   #   build:
   #     context: ./services/yolo_detector
-  #     network: host
   #   # Use this service instead of yolo-detector-nvidia on a host with an AMD
   #   # GPU (ROCm) or no GPU at all; otherwise the detector runs on CPU.
   #   # Only enable one of yolo-detector / yolo-detector-nvidia at a time.
@@ -213,8 +227,8 @@ services:
 
   sim-uav1:
     build:
-      context: ./services/sim_vehicle
-      network: host
+      context: .
+      dockerfile: services/sim_vehicle/Dockerfile
     environment:
       SERVER_WS_URL: ws://yp-server:8000/ws/vehicle
       VEHICLE_TYPE: uav
@@ -231,8 +245,8 @@ services:
 
   sim-uav2:
     build:
-      context: ./services/sim_vehicle
-      network: host
+      context: .
+      dockerfile: services/sim_vehicle/Dockerfile
     environment:
       SERVER_WS_URL: ws://yp-server:8000/ws/vehicle
       VEHICLE_TYPE: uav
@@ -249,8 +263,8 @@ services:
 
   sim-usv:
     build:
-      context: ./services/sim_vehicle
-      network: host
+      context: .
+      dockerfile: services/sim_vehicle/Dockerfile
     environment:
       SERVER_WS_URL: ws://yp-server:8000/ws/vehicle
       VEHICLE_TYPE: usv
@@ -267,8 +281,8 @@ services:
 
   sim-uuv:
     build:
-      context: ./services/sim_vehicle
-      network: host
+      context: .
+      dockerfile: services/sim_vehicle/Dockerfile
     environment:
       SERVER_WS_URL: ws://yp-server:8000/ws/vehicle
       VEHICLE_TYPE: uuv
@@ -285,8 +299,9 @@ services:
 
   sim-umaa:
     build:
-      context: ./services/umaa_bridge
-      network: host
+      context: ./companion_vehicle_software/umaa_piScripts
+      additional_contexts:
+        yp_common: ./yp_common
     environment:
       SERVER_WS_URL: ws://yp-server:8000/ws/vehicle
       VEHICLE_ID: sim-umaa
@@ -360,7 +375,8 @@ services:
   px4-yp-bridge:
     profiles: ["px4"]
     build:
-      context: ./services/px4_mavros_bridge
+      context: .
+      dockerfile: services/px4_mavros_bridge/Dockerfile
     environment:
       VEHICLE_ID: px4-uav
       VEHICLE_TYPE: uav
@@ -369,7 +385,6 @@ services:
       SETPOINT_HZ: "5"
       AUTO_ARM_OFFBOARD: "true"
       GLOBAL_SETPOINT_FRAME: "6"
-      DISCOVER_MAVROS_TOPICS: "true"
     depends_on:
       - yp-server
       - rosbridge
@@ -394,7 +409,10 @@ services:
   umaa-bridge:
     profiles: ["umaa-real"]
     build:
-      context: ./services/umaa_bridge
+      context: ./companion_vehicle_software/umaa_piScripts
+    command: ["python", "-u", "umaa_bridge_wServer.py"]
+    ports:
+      - "8082:8082"
     environment:
       VEHICLE_ID: umaa-01
       VEHICLE_TYPE: usv
@@ -410,8 +428,14 @@ services:
       RTI_NAVSATFIX_TOPIC: ""
       RTI_BATTERY_TOPIC: ""
       RTI_HEARTBEAT_TOPIC: ""
+      WEB_PORT: "8082"
+      UMAA_CONFIG_PATH: /data/umaa/umaa_config.json
+    volumes:
+      - ./data/umaa:/data/umaa
     depends_on:
       - yp-server
 
 volumes:
   influx-data:
+  caddy-data:
+  caddy-config:

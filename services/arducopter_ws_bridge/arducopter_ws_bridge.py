@@ -10,6 +10,7 @@ from pymavlink import mavutil
 import websockets
 
 import sar_missions
+from yp_common.landing import LandStepController
 from yp_common.geometry import (
     bearing_degrees as _bearing_degrees,
     destination_point as _destination_point,
@@ -17,6 +18,20 @@ from yp_common.geometry import (
     relative_yaw_to_global as _relative_yaw_to_global,
     distance_m as _distance_m,
     north_east_delta_m as _north_east_delta_m,
+)
+from yp_common.telemetry import (
+    BEHAVIOR_ABSOLUTE_MISSION,
+    BEHAVIOR_IDLE,
+    BEHAVIOR_MOB_SEARCH,
+    BEHAVIOR_SEARCH_GRID,
+    BEHAVIOR_SHIP_RELATIVE,
+    BEHAVIOR_TAKEOFF,
+    EVENT_LAND_ON_BOAT_TOUCHDOWN,
+    BehaviorTracker,
+    behavior_for_command,
+    build_event,
+    build_telemetry,
+    gps_block_from_mavlink,
 )
 
 VEHICLE_ID = os.getenv("VEHICLE_ID", "arducopter-uav")
@@ -77,66 +92,11 @@ _ship_relative_thread: threading.Thread | None = None
 _ship_relative_stop_event: threading.Event | None = None
 _last_rtb_step_time = 0.0
 _rtb_guided_forced = False
-_last_land_step_time = 0.0
-_land_step_guided_forced = False
+_land_controller = LandStepController()
 _landed_state = 0  # MAV_LANDED_STATE_UNDEFINED until EXTENDED_SYS_STATE arrives
-_land_touchdown_since: float | None = None
-_land_touchdown_sent = False
-
-
-def create_navsatfix_message(lat: float, lon: float, alt: float, heading: float | None = None) -> dict:
-    now = time.time()
-    sec = int(now)
-    nanosec = int((now - sec) * 1e9)
-
-    payload = {
-        "vehicle_id": VEHICLE_ID,
-        "vehicle_type": VEHICLE_TYPE,
-        "topic": f"/vehicles/{VEHICLE_ID}/navsatfix",
-        "type": "sensor_msgs/msg/NavSatFix",
-        "stamp": now,
-        "msg": {
-            "header": {
-                "stamp": {"sec": sec, "nanosec": nanosec},
-                "frame_id": "map",
-            },
-            "status": {"status": 0, "service": 1},
-            "latitude": lat,
-            "longitude": lon,
-            "altitude": alt,
-            "position_covariance": [0.0] * 9,
-            "position_covariance_type": 0,
-        },
-    }
-
-    if heading is not None:
-        payload["msg"]["heading"] = heading
-
-    return payload
-
-
-def create_gps_fix_message(msg) -> dict:
-    fix_type = getattr(msg, "fix_type", 0)
-    eph = getattr(msg, "eph", 65535)
-    epv = getattr(msg, "epv", 65535)
-    h_acc = getattr(msg, "h_acc", None)
-    v_acc = getattr(msg, "v_acc", None)
-    satellites_visible = getattr(msg, "satellites_visible", 255)
-    fix_labels = {0: "No GPS", 1: "No Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed", 7: "Static", 8: "PPP"}
-    return {
-        "vehicle_id": VEHICLE_ID,
-        "vehicle_type": VEHICLE_TYPE,
-        "topic": f"/vehicles/{VEHICLE_ID}/gps_fix",
-        "type": f"mavlink/{msg.get_type()}",
-        "stamp": time.time(),
-        "msg": {
-            "fix_type": fix_type,
-            "fix_type_label": fix_labels.get(fix_type, "Unknown"),
-            "satellites_visible": satellites_visible if satellites_visible != 255 else None,
-            "horizontal_accuracy_m": (h_acc / 1000.0) if h_acc else ((eph / 100.0) if eph != 65535 else None),
-            "vertical_accuracy_m": (v_acc / 1000.0) if v_acc else ((epv / 100.0) if epv != 65535 else None),
-        },
-    }
+behavior_tracker = BehaviorTracker()
+_current_mode: str | None = None
+_armed_state: bool | None = None
 
 
 def _ui_ws_url() -> str:
@@ -349,6 +309,7 @@ def _run_ship_relative_mission(master, ship_vehicle_id: str, local_waypoints: li
                     guided_requested_at = time.monotonic()
                 elif time.monotonic() - guided_requested_at > 1.0 and master.flightmode != "GUIDED":
                     print("[SHIP-REL] Safety pilot has taken control; halting ship-relative guidance")
+                    behavior_tracker.finish(BEHAVIOR_SHIP_RELATIVE)
                     return
             except Exception:
                 pass
@@ -399,6 +360,7 @@ def _run_ship_relative_mission(master, ship_vehicle_id: str, local_waypoints: li
 
     if not hold_last_waypoint:
         print("[SHIP-REL] Mission complete.")
+    behavior_tracker.finish(BEHAVIOR_SHIP_RELATIVE)
 
 def goto_waypoint(master, target_lat, target_lon, target_alt, timeout=30, force_guided=True):
     """Send vehicle to a waypoint.
@@ -494,79 +456,18 @@ def follow_yp_velocity(master, command: dict) -> None:
 
 
 def execute_land_step(master, command: dict) -> bool:
-    """Stream a moving pad target, including descent or hover velocity.
+    """Stream a velocity-only landing command (pad tracking + constant sink rate).
 
-    Returns True once ArduCopter's own onboard landing detector
-    (EXTENDED_SYS_STATE.landed_state) confirms real ground contact and this
-    call has disarmed the vehicle -- independent of any preset altitude.
+    Returns True once this call has disarmed the vehicle, either on
+    EXTENDED_SYS_STATE.landed_state == ON_GROUND or on the stalled-descent backup.
     """
-    global _last_land_step_time, _land_step_guided_forced, _land_touchdown_since, _land_touchdown_sent
-    target = command.get("target", {})
-    lat = target.get("latitude")
-    lon = target.get("longitude")
-    alt = target.get("altitude")
-
-    if None in (lat, lon, alt):
-        return False
-
-    vn = float(command.get("velocity_north_ms", 0.0))
-    ve = float(command.get("velocity_east_ms", 0.0))
-    vd = float(command.get("sink_rate_ms", 0.0))  # Positive = downward velocity
-    yaw_rad = math.radians(float(command.get("heading", 0.0)))
-
-    # A gap in steps means the sequence just (re)started, so force GUIDED once
-    # and reset touchdown tracking for the new attempt. While steps are
-    # continuous, never force the mode back -- if the safety pilot switches
-    # modes to take control, respect it and stop guiding.
-    now = time.monotonic()
-    if now - _last_land_step_time > 1.0:
-        _land_step_guided_forced = False
-        _land_touchdown_since = None
-        _land_touchdown_sent = False
-    _last_land_step_time = now
-
-    # Real ground contact, reported by ArduCopter's own IMU/throttle-based
-    # landing detector -- not a preset altitude the boat deck may not match.
-    if _landed_state == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND:
-        if _land_touchdown_since is None:
-            _land_touchdown_since = now
-        if bool(command.get("auto_disarm", True)) and not _land_touchdown_sent:
-            dwell_s = float(command.get("touchdown_dwell_s", 1.5))
-            if now - _land_touchdown_since >= dwell_s:
-                master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 21196, 0, 0, 0, 0, 0)
-                _land_touchdown_sent = True
-                print("[LAND] Onboard landing detector confirms touchdown; disarmed.")
-                return True
-        return False
-    _land_touchdown_since = None
-
-    try:
-        if not _land_step_guided_forced:
-            master.set_mode("GUIDED")
-            _land_step_guided_forced = True
-        elif master.flightmode != "GUIDED":
-            print("[LAND] Safety pilot has taken control; halting land-on-boat guidance")
-            return False
-    except Exception:
-        pass
-
-    master.mav.set_position_target_global_int_send(
-        0,
-        master.target_system,
-        master.target_component,
-        mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-        0b100111000000,
-        int(float(lat) * 1e7),
-        int(float(lon) * 1e7),
-        float(alt),
-        vn, ve, vd,
-        0, 0, 0,
-        yaw_rad, 0,
-    )
-    return False
+    state = _snapshot_vehicle_state()
+    fresh = state.get("lat") is not None and time.time() - float(state.get("stamp") or 0.0) < 1.0
+    position = (float(state["lat"]), float(state["lon"]), float(state["alt"])) if fresh else None
+    return _land_controller.step(master, command, _landed_state, position)
 
 async def telemetry_loop() -> None:
-    global _landed_state
+    global _landed_state, _current_mode, _armed_state
     print("\n==============================", flush=True)
     print(" ARDUCOPTER MAVLINK BRIDGE ", flush=True)
     print("==============================\n", flush=True)
@@ -622,6 +523,7 @@ async def telemetry_loop() -> None:
             print("[SUCCESS] WebSocket connected!")
             counter = 0
             last_send_time = time.time()
+            last_mav_rx = time.time()
             
             while True:
                 # 1. Listen for incoming WebSocket commands (short timeout to avoid blocking)
@@ -637,19 +539,18 @@ async def telemetry_loop() -> None:
                             command_data = server_msg.get("command", {})
                             cmd_type = command_data.get("type")
 
-                            if cmd_type != "ship_relative_trajectory":
+                            if cmd_type not in ("ship_relative_trajectory", "rtcm_data"):
                                 _stop_ship_relative_mission()
+
+                            if cmd_type != "rtcm_data":
+                                behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
 
                             if cmd_type == "rtb_follow":
                                 follow_yp_velocity(master, command_data)
                             elif cmd_type == "land_on_boat_step":
                                 if execute_land_step(master, command_data):
-                                    await ws.send(json.dumps({
-                                        "vehicle_id": VEHICLE_ID,
-                                        "type": "yp_ground_station/LandOnBoatTouchdown",
-                                        "msg": {"landed": True},
-                                        "stamp": time.time(),
-                                    }))
+                                    behavior_tracker.set(BEHAVIOR_IDLE)
+                                    await ws.send(json.dumps(build_event(VEHICLE_ID, VEHICLE_TYPE, EVENT_LAND_ON_BOAT_TOUCHDOWN)))
                             elif cmd_type == "waypoint": # simple one-shot goto command (in inertial frame) with lat/lon/alt in the payload
                                 target = command_data.get("target", {})
                                 source = server_msg.get("source")
@@ -771,15 +672,29 @@ async def telemetry_loop() -> None:
                 # consuming COMMAND_ACKs that the mission sequence is waiting for.
                 msg = None
                 if not _sar_mission_lock.locked():
-                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
+                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT"], blocking=False)
+                if msg is not None or _sar_mission_lock.locked():
+                    last_mav_rx = time.time()
+                elif time.time() - last_mav_rx > 5.0:
+                    raise ConnectionError("MAVLink connection lost (no telemetry for 5s)")
                 
                 # 3. Process and send telemetry at the specified SEND_HZ rate
                 now = time.time()
                 telemetry_sample = None
                 if msg is not None and msg.get_type() == "EXTENDED_SYS_STATE":
                     _landed_state = msg.landed_state
+                elif msg is not None and msg.get_type() == "HEARTBEAT":
+                    _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    try:
+                        _current_mode = master.flightmode
+                    except Exception:
+                        pass
+                    if not _armed_state:
+                        behavior_tracker.set(BEHAVIOR_IDLE)
+                    else:
+                        behavior_tracker.observe_mode(_current_mode)
                 elif msg is not None and msg.get_type() in ("GPS_RAW_INT", "GPS2_RAW"):
-                    await ws.send(json.dumps(create_gps_fix_message(msg)))
+                    await ws.send(json.dumps(build_telemetry(VEHICLE_ID, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
                 elif msg is not None:
                     lat = msg.lat / 1e7
                     lon = msg.lon / 1e7
@@ -798,7 +713,7 @@ async def telemetry_loop() -> None:
 
                     lat, lon, alt, heading = telemetry_sample
 
-                    payload = create_navsatfix_message(lat, lon, alt, heading)
+                    payload = build_telemetry(VEHICLE_ID, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state)
                     json_payload = json.dumps(payload)
 
                     await ws.send(json_payload)
@@ -849,6 +764,8 @@ def _run_search_grid(
         except Exception as exc:
             print(f"[SAR] Search grid error: {exc}")
             traceback.print_exc()
+        finally:
+            behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
 
 
 def _run_mob_search(
@@ -887,21 +804,32 @@ def _run_mob_search(
         except Exception as exc:
             print(f"[SAR] MOB search error: {exc}")
             traceback.print_exc()
+        finally:
+            behavior_tracker.finish(BEHAVIOR_MOB_SEARCH)
 
 
 def _run_takeoff(master, altitude_m: float) -> None:
-    with _sar_mission_lock:
-        try:
+    try:
+        with _sar_mission_lock:
             sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
             time.sleep(0.3)
             if not sar_missions.arm_vehicle(master):
                 print("[MISSION] Takeoff arm failed")
+                behavior_tracker.finish(BEHAVIOR_TAKEOFF)
                 return
             time.sleep(0.3)
             master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, float("nan"), 0, 0, altitude_m)
             print(f"[MISSION] Takeoff command sent to {altitude_m}m")
-        except Exception as exc:
-            print(f"[MISSION] takeoff error: {exc}")
+        deadline = time.time() + 60.0
+        while time.time() < deadline and behavior_tracker.get() == BEHAVIOR_TAKEOFF:
+            alt = _snapshot_vehicle_state().get("alt")
+            if alt is not None and alt >= altitude_m - 1.0:
+                break
+            time.sleep(0.5)
+        behavior_tracker.finish(BEHAVIOR_TAKEOFF)
+    except Exception as exc:
+        print(f"[MISSION] takeoff error: {exc}")
+        behavior_tracker.finish(BEHAVIOR_TAKEOFF)
 
 
 def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guided_on_complete: bool) -> None:
@@ -915,21 +843,25 @@ def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guide
             )
             if not mission_items:
                 print("[MISSION] mission_plan has no valid waypoints.")
+                behavior_tracker.finish(BEHAVIOR_ABSOLUTE_MISSION)
                 return
 
             print(f"[MISSION] Uploading mission with {len(mission_items)} waypoints")
             if not sar_missions.upload_mission(master, mission_items):
                 print("[MISSION] Mission upload failed")
+                behavior_tracker.finish(BEHAVIOR_ABSOLUTE_MISSION)
                 return
 
             if auto_arm_start:
                 # Arm in GUIDED first: ArduPilot refuses to arm from a disarmed AUTO mode.
-                sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
-                time.sleep(0.2)
-                sar_missions.arm_vehicle(master)
-                time.sleep(0.2)
-                sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
-                time.sleep(0.2)
+                sar_missions.set_mode(master, "GUIDED")
+                time.sleep(1.5)
+                if not sar_missions.arm_vehicle(master):
+                    print("[MISSION] Arming failed; mission not started")
+                    return
+                time.sleep(0.5)
+                sar_missions.set_mode(master, "AUTO")
+                time.sleep(1.0)
                 sar_missions.start_mission(master)
                 print("[MISSION] Mission armed and started")
         except Exception as exc:

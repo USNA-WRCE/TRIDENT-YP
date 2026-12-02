@@ -68,6 +68,12 @@ instance/
 # Local authentication database
 data/auth/*.db
 data/auth/*.db-*
+data/vosk_models/
+data/voice_models/
+data/piper_voice/
+
+# LIFEGUARD files, there for development purposes, not needed for production
+LIFEGUARD-yp_mob
 
 # Scrapy stuff:
 .scrapy
@@ -235,3 +241,4 @@ data/tile-cache/
 data/influx/
 data/yolo_models/
 data/logs/
+companion_vehicle_software/umaa_piScripts/IMPLEMENTATION_BASELINE.md

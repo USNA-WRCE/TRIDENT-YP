@@ -64,7 +64,6 @@ APPLICATION_SETTING_DEFAULTS: dict[str, Any] = {
     "rtb_stern_distance_m": 35.0,
     "rtb_altitude_m": 30.0,
     "rtb_yp_safe_distance_m": 20.0,
-    "land_on_boat_hover_clearance_m": 0.5,
     "land_on_boat_descent_rate_ms": 0.5,
     "land_on_boat_pad_offset_m": -0.4,
     "land_on_boat_alignment_radius_m": 1.0,
@@ -76,6 +75,7 @@ APPLICATION_SETTING_DEFAULTS: dict[str, Any] = {
     "mob_corridor_half_width_m": 50.0,
     "mob_takeoff_altitude_m": 30.0,
     "mob_climb_speed_ms": 8.0,
+    "voice_confirmation_mode": "risky",
     "yp_role_vehicle_id": None,
     "rtk_source_type": "serial",
     "rtk_host_or_port": "/dev/ttyACM0",
@@ -141,6 +141,9 @@ def normalize_application_settings(payload: dict[str, Any]) -> dict[str, Any]:
             value = normalized_cameras
         elif key == "yp_role_vehicle_id":
             value = str(value).strip() if value and str(value).strip() else None
+        elif key == "voice_confirmation_mode":
+            if value not in ("risky", "all", "none"):
+                raise ValueError("voice_confirmation_mode must be risky, all, or none")
         elif key == "rtk_source_type":
             if value not in ("serial", "tcp", "udp", "disabled"):
                 raise ValueError("rtk_source_type must be serial, tcp, udp, or disabled")
@@ -149,8 +152,10 @@ def normalize_application_settings(payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("rtk_host_or_port must be a non-empty hostname or serial path")
             value = value.strip()
         elif key == "land_on_boat_pad_offset_m":
+            if isinstance(value, bool):
+                raise ValueError(f"{key} must be a finite number")
             value = float(value)
-            if isinstance(value, bool) or not math.isfinite(value):
+            if not math.isfinite(value):
                 raise ValueError(f"{key} must be a finite number")
         else:
             value = _positive_number(key, value)
