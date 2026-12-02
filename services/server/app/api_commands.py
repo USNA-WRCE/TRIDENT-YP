@@ -23,6 +23,7 @@ COMMAND_PERMISSIONS: dict[str, str] = {
     "mob": "trigger_mob",
     "mission_plan": "upload_mission",
     "ship_relative_trajectory": "upload_mission",
+    "ship_relative_circle": "upload_mission",
     "arm": "arm_disarm",
     "disarm": "arm_disarm",
     "takeoff": "arm_disarm",
@@ -119,6 +120,47 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
             "force_guided_on_complete": bool(raw.get("force_guided_on_complete", False)),
             "waypoints": waypoints,
         }
+
+    if cmd_type == "ship_relative_circle":
+        ship_vehicle_id = raw.get("ship_vehicle_id")
+        if not isinstance(ship_vehicle_id, str) or not ship_vehicle_id:
+            raise CommandValidationError("ship_vehicle_id is required")
+
+        radius = _number(raw.get("radius_m"), "radius_m", minimum=1.0, maximum=75.0)
+        waypoint_count = raw.get("waypoint_count", 8)
+        if isinstance(waypoint_count, bool) or not isinstance(waypoint_count, int) or not 3 <= waypoint_count <= 100:
+            raise CommandValidationError("waypoint_count must be an integer from 3 to 100")
+
+        loop_count = raw.get("loop_count", 1)
+        if isinstance(loop_count, bool) or not isinstance(loop_count, int) or not 1 <= loop_count <= 100:
+            raise CommandValidationError("loop_count must be an integer from 1 to 100")
+
+        face_ship = raw.get("face_ship", False)
+        hold_last_waypoint = raw.get("hold_last_waypoint", False)
+        if not isinstance(face_ship, bool) or not isinstance(hold_last_waypoint, bool):
+            raise CommandValidationError("face_ship and hold_last_waypoint must be true or false")
+
+        altitude = _number(raw.get("altitude_m", 15.0), "altitude_m", minimum=0.0, maximum=20000.0)
+        local_waypoints = []
+        for index in range(waypoint_count):
+            angle = 2.0 * math.pi * index / waypoint_count
+            local_waypoints.append({
+                "x": radius * math.sin(angle),
+                "y": radius * math.cos(angle),
+                "z": altitude,
+                "yaw_deg": 0.0,
+            })
+
+        return normalize_api_command({
+            "type": "ship_relative_trajectory",
+            "ship_vehicle_id": ship_vehicle_id,
+            "local_waypoints": local_waypoints,
+            "arrival_radius_m": raw.get("arrival_radius_m", 6.0),
+            "update_hz": raw.get("update_hz", 10.0),
+            "face_ship": face_ship,
+            "loop_count": loop_count,
+            "hold_last_waypoint": hold_last_waypoint,
+        })
 
     if cmd_type == "ship_relative_trajectory":
         ship_vehicle_id = raw.get("ship_vehicle_id")

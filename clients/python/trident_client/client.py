@@ -306,6 +306,21 @@ class TridentClient:
             "loop_count": loops, "hold_last_waypoint": hold_last_waypoint,
         })
 
+    def ship_relative_circle(self, vehicle_id: str, ship_id: str, radius_m: float, *, waypoint_count: int = 8,
+                             altitude_m: float = 15.0, loops: int = 1, face_ship: bool = False,
+                             hold_last_waypoint: bool = False) -> CommandAck:
+        """Fly a generated circle relative to a moving ship; altitude_m is the vertical offset above it."""
+        return self.send_command(vehicle_id, {
+            "type": "ship_relative_circle",
+            "ship_vehicle_id": ship_id,
+            "radius_m": radius_m,
+            "waypoint_count": waypoint_count,
+            "altitude_m": altitude_m,
+            "loop_count": loops,
+            "face_ship": face_ship,
+            "hold_last_waypoint": hold_last_waypoint,
+        })
+
     def set_velocity(self, vehicle_id: str, speed_ms: float, heading_deg: float, vertical_ms: float = 0.0) -> CommandAck:
         """Command a ground speed along a true-north heading (the vehicle also points that way).
 

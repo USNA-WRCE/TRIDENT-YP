@@ -219,6 +219,7 @@ A `200` response means the command was queued to the vehicle: `{"ok": true, "del
 | `waypoint` | `target: {latitude, longitude, altitude?}` | `send_waypoint` |
 | `mission_plan` | `waypoints: [{latitude, longitude, altitude, acceptance_radius_m?, hold_time_s?}]`, `auto_arm_start?`, `force_guided_on_complete?` | `upload_mission` |
 | `ship_relative_trajectory` | `ship_vehicle_id`, `local_waypoints: [{x, y, z, yaw_deg?}]` (x right, y ahead, z up, meters), `arrival_radius_m?`, `update_hz?`, `face_ship?`, `loop_count?`, `hold_last_waypoint?` | `upload_mission` |
+| `ship_relative_circle` | `ship_vehicle_id`, `radius_m` (1-75), `waypoint_count` (3-100, default 8), `altitude_m?` (vertical offset above ship, 0-20000, default 15), `loop_count?` (1-100), `arrival_radius_m?`, `update_hz?`, `face_ship?`, `hold_last_waypoint?` | `upload_mission` |
 | `search_grid` | `lat`, `lon`, `grid_size_m?`, `swath_m?`, `altitude_m?` | `search_grid` |
 | `rtb`, `land_on_boat` | none | `send_rtb` |
 | `arm`, `disarm`, `takeoff` | `takeoff`: `altitude_m?` | `arm_disarm` |

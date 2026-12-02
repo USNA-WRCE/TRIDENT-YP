@@ -15,7 +15,7 @@ interface CommandAcknowledgement {
 }
 
 export function commandAckSpeech(payload: CommandAcknowledgement): string | null {
-  if (payload.source !== "ui" && payload.source !== "sar_api") return null;
+  if (payload.source !== "ui" && payload.source !== "sar_api" && payload.source !== "api") return null;
   const vehicleId = String(payload.vehicle_id || "vehicle");
   const command = payload.command;
   if (!command) return null;

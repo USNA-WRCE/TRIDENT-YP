@@ -64,6 +64,23 @@ class ClientTests(unittest.TestCase):
         self.client.follow_vehicle("boat-01", "uav-01", standoff_m=20)
         self.assertEqual(self.sent(), {"type": "follow_vehicle", "target_vehicle_id": "uav-01", "standoff_m": 20})
 
+    def test_ship_relative_circle_sends_parameters_for_server_generation(self):
+        self.client.ship_relative_circle(
+            "uav-01", "yp", 30, waypoint_count=12, altitude_m=20, loops=3,
+            face_ship=True, hold_last_waypoint=True,
+        )
+
+        self.assertEqual(self.sent(), {
+            "type": "ship_relative_circle",
+            "ship_vehicle_id": "yp",
+            "radius_m": 30,
+            "waypoint_count": 12,
+            "altitude_m": 20,
+            "loop_count": 3,
+            "face_ship": True,
+            "hold_last_waypoint": True,
+        })
+
     def test_http_errors_map_to_exceptions(self):
         for status, error in ((400, InvalidCommand), (401, AuthenticationError), (403, PermissionDenied),
                               (404, VehicleNotFound), (409, VehicleNotConnected)):

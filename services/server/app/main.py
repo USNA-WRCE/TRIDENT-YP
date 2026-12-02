@@ -2359,14 +2359,29 @@ async def ui_ws(websocket: WebSocket, token: Optional[str] = None) -> None:
             payload = await websocket.receive_json()
             if payload.get("op") == "command":
                 # Check permissions for the command type
-                cmd_type = payload.get("command", {}).get("type")
+                command = payload.get("command", {})
+                cmd_type = command.get("type")
                 if not _check_command_permission(user, cmd_type):
                     await websocket.send_json({
                         "error": "Insufficient permissions for this command",
                         "command_type": cmd_type
                     })
                     continue
-                await route_command(payload.get("vehicle_id"), payload.get("command", {}), source="ui", issued_by=user.username)
+                if cmd_type == "ship_relative_circle":
+                    try:
+                        command = normalize_api_command(command)
+                    except CommandValidationError as error:
+                        await websocket.send_json({"error": str(error), "command_type": cmd_type})
+                        continue
+                    async with state_lock:
+                        ship_known = command["ship_vehicle_id"] in vehicles
+                    if not ship_known:
+                        await websocket.send_json({
+                            "error": f"ship vehicle not found: {command['ship_vehicle_id']}",
+                            "command_type": cmd_type,
+                        })
+                        continue
+                await route_command(payload.get("vehicle_id"), command, source="ui", issued_by=user.username)
     except WebSocketDisconnect:
         pass
     finally:
