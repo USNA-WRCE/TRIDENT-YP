@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.auth import (
     MAX_SERVICE_TOKEN_DAYS, PERMISSION_LEVELS, User, create_service_token, list_service_tokens,
-    revoke_service_token, create_access_token, create_user, delete_user, get_current_user,
+    revoke_service_token, update_service_token, create_access_token, create_user, delete_user, get_current_user,
     get_db_session, list_users, record_login, require_permission,
     set_user_permissions, update_user_password, update_user_permissions,
     verify_password,
@@ -197,57 +197,126 @@ async def create_service_token_endpoint(
     payload: dict[str, Any] = Body(default={}),
     authorization: Optional[str] = Header(default=None),
 ) -> JSONResponse:
-    """Create a service account and long-lived API token (admin only). The token is returned once."""
-    authorization_error = require_permission(authorization, "manage_users")
-    if authorization_error:
-        return authorization_error
-    admin = get_current_user(authorization[7:] if authorization else None)
+    """Create a service token (admin for any user/standalone account, or regular user for themselves)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return JSONResponse({"error": "missing or invalid authorization header"}, status_code=401)
+    caller = get_current_user(authorization[7:])
+    if not caller:
+        return JSONResponse({"error": "invalid or expired token"}, status_code=401)
+    if getattr(caller, "service_token_name", None):
+        return JSONResponse({"error": "insufficient permissions"}, status_code=403)
 
+    is_admin = caller.has_permission("manage_users")
     name = str(payload.get("name") or "").strip()
-    permissions = payload.get("permissions")
-    if isinstance(permissions, list):
-        if not all(isinstance(permission, str) for permission in permissions):
-            return JSONResponse({"error": "permissions must be a list of strings"}, status_code=400)
-        granted = set(permissions)
-    else:
-        level = str(payload.get("permission_level") or "waypoint_command").strip()
-        if level not in PERMISSION_LEVELS:
-            return JSONResponse({"error": f"Invalid permission level: {level}"}, status_code=400)
-        granted = set(PERMISSION_LEVELS[level])
+    owner_username_raw = payload.get("username")
+    owner_username = str(owner_username_raw).strip() if owner_username_raw is not None else ""
+
+    if not is_admin:
+        if owner_username and owner_username != caller.username:
+            return JSONResponse({"error": "insufficient permissions"}, status_code=403)
+        owner_username = caller.username
+
+    granted: Optional[set[str]] = None
+    if not owner_username:
+        permissions = payload.get("permissions")
+        if isinstance(permissions, list):
+            if not all(isinstance(permission, str) for permission in permissions):
+                return JSONResponse({"error": "permissions must be a list of strings"}, status_code=400)
+            granted = set(permissions)
+        else:
+            level = str(payload.get("permission_level") or "waypoint_command").strip()
+            if level not in PERMISSION_LEVELS:
+                return JSONResponse({"error": f"Invalid permission level: {level}"}, status_code=400)
+            granted = set(PERMISSION_LEVELS[level])
+
     try:
         expires_days = int(payload.get("expires_days") or 365)
     except (TypeError, ValueError):
         return JSONResponse({"error": f"expires_days must be an integer up to {MAX_SERVICE_TOKEN_DAYS}"}, status_code=400)
 
-    success, message, token, expires_at = create_service_token(name, admin.username if admin else None, granted, expires_days)
+    success, message, token, expires_at, bound_username, granted_list = create_service_token(
+        name,
+        caller.username,
+        granted,
+        expires_days,
+        owner_username=owner_username or None,
+    )
     if not success:
         return JSONResponse({"error": message}, status_code=400)
     return JSONResponse({
         "ok": True,
         "message": message,
         "token": token,
-        "username": f"svc-{name}",
-        "permissions": sorted(granted),
+        "username": bound_username,
+        "permissions": granted_list,
         "expires_at": expires_at.isoformat() if expires_at else None,
     })
 
 
 @router.get("/api/auth/service-tokens")
-async def list_service_tokens_endpoint(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
-    """List service tokens without their secret values (admin only)."""
-    authorization_error = require_permission(authorization, "manage_users")
-    if authorization_error:
-        return authorization_error
-    return JSONResponse({"tokens": list_service_tokens()})
+async def list_service_tokens_endpoint(
+    include_token: bool = False,
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    """List service tokens. Admins see all; non-admin users see tokens tied to their account."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return JSONResponse({"error": "missing or invalid authorization header"}, status_code=401)
+    caller = get_current_user(authorization[7:])
+    if not caller:
+        return JSONResponse({"error": "invalid or expired token"}, status_code=401)
+    if getattr(caller, "service_token_name", None):
+        return JSONResponse({"error": "insufficient permissions"}, status_code=403)
+
+    is_admin = caller.has_permission("manage_users")
+    tokens = list_service_tokens(
+        for_username=None if is_admin else caller.username,
+        include_token=include_token,
+    )
+    return JSONResponse({"tokens": tokens})
+
+
+@router.put("/api/auth/service-tokens/{name}")
+async def update_service_token_endpoint(
+    name: str,
+    payload: dict[str, Any] = Body(default={}),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    """Update a service token's expiry (admin or token owner)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return JSONResponse({"error": "missing or invalid authorization header"}, status_code=401)
+    caller = get_current_user(authorization[7:])
+    if not caller:
+        return JSONResponse({"error": "invalid or expired token"}, status_code=401)
+    if getattr(caller, "service_token_name", None):
+        return JSONResponse({"error": "insufficient permissions"}, status_code=403)
+
+    try:
+        expires_days = int(payload.get("expires_days"))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": f"expires_days must be an integer up to {MAX_SERVICE_TOKEN_DAYS}"}, status_code=400)
+
+    is_admin = caller.has_permission("manage_users")
+    success, message, updated = update_service_token(name, expires_days, caller.username, is_admin)
+    if not success:
+        status_code = 403 if message == "insufficient permissions" else (404 if "not found" in message else 400)
+        return JSONResponse({"error": message}, status_code=status_code)
+    return JSONResponse({"ok": True, "message": message, **(updated or {})})
 
 
 @router.delete("/api/auth/service-tokens/{name}")
 async def revoke_service_token_endpoint(name: str, authorization: Optional[str] = Header(default=None)) -> JSONResponse:
-    """Revoke a service token and delete its service account (admin only)."""
-    authorization_error = require_permission(authorization, "manage_users")
-    if authorization_error:
-        return authorization_error
-    success, message = revoke_service_token(name)
+    """Revoke a service token (admin or token owner)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return JSONResponse({"error": "missing or invalid authorization header"}, status_code=401)
+    caller = get_current_user(authorization[7:])
+    if not caller:
+        return JSONResponse({"error": "invalid or expired token"}, status_code=401)
+    if getattr(caller, "service_token_name", None):
+        return JSONResponse({"error": "insufficient permissions"}, status_code=403)
+
+    is_admin = caller.has_permission("manage_users")
+    success, message = revoke_service_token(name, caller_username=caller.username, is_admin=is_admin)
     if not success:
-        return JSONResponse({"error": message}, status_code=404)
+        status_code = 403 if message == "insufficient permissions" else 404
+        return JSONResponse({"error": message}, status_code=status_code)
     return JSONResponse({"ok": True, "message": message})

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { deleteInfluxData, fetchSettings, interpretVoiceCommand, listHistoricalVehicles, login, synthesizeVoiceFeedback, updateSettings, updateDeconflictionSettings } from "./api";
+import { createServiceToken, deleteInfluxData, fetchSettings, interpretVoiceCommand, listHistoricalVehicles, listServiceTokens, login, revokeServiceToken, synthesizeVoiceFeedback, updateDeconflictionSettings, updateServiceToken, updateSettings } from "./api";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -114,6 +114,83 @@ describe("authenticated API requests", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: "Vehicle connected." }),
       }),
+    );
+  });
+
+  it("creates, lists, updates, and revokes service tokens with user binding and expiry options", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({
+          ok: true,
+          message: "Service account 'operator' created",
+          token: "jwt-token-value",
+          username: "operator",
+          permissions: ["read_telemetry"],
+          expires_at: "2027-03-04T00:00:00Z",
+        }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({
+          tokens: [{
+            name: "my-key",
+            username: "operator",
+            created_by: "operator",
+            created_at: "2026-12-04T00:00:00Z",
+            expires_at: "2027-03-04T00:00:00Z",
+            revoked: false,
+            token: "jwt-token-value",
+          }],
+        }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({
+          ok: true,
+          name: "my-key",
+          username: "operator",
+          expires_at: "2027-06-04T00:00:00Z",
+          token: "rotated-jwt-token",
+        }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
+    const created = await createServiceToken("my-key", { username: "operator", expiresDays: 90 });
+    expect(created.token).toBe("jwt-token-value");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/auth/service-tokens",
+      expect.objectContaining({
+        credentials: "include",
+        method: "POST",
+        body: JSON.stringify({ name: "my-key", expires_days: 90, username: "operator" }),
+      }),
+    );
+
+    const tokens = await listServiceTokens();
+    expect(tokens).toHaveLength(1);
+    expect(tokens[0].token).toBe("jwt-token-value");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/auth/service-tokens?include_token=true",
+      expect.objectContaining({ credentials: "include" }),
+    );
+
+    const updated = await updateServiceToken("my-key", 180);
+    expect(updated.token).toBe("rotated-jwt-token");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/auth/service-tokens/my-key",
+      expect.objectContaining({
+        credentials: "include",
+        method: "PUT",
+        body: JSON.stringify({ expires_days: 180 }),
+      }),
+    );
+
+    await expect(revokeServiceToken("my-key")).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      "/api/auth/service-tokens/my-key",
+      expect.objectContaining({ credentials: "include", method: "DELETE" }),
     );
   });
 });

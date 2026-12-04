@@ -175,6 +175,45 @@ class VehicleAPITests(DatabaseTestCase):
         self.assertEqual(self.client.post("/api/auth/service-tokens", json={"name": "x"}, headers=headers).status_code, 403)
         self.assertEqual(self.client.post("/api/auth/login", json={"username": "svc-script", "password": "x"}).status_code, 401)
 
+    def test_user_bound_service_tokens_and_expiry_updates(self):
+        auth.create_user("alice", "password", "waypoint_command")
+        auth.create_user("bob", "password", "view_only")
+
+        # Admin creates a token bound to alice
+        created_by_admin = self.client.post("/api/auth/service-tokens", json={
+            "name": "alice-admin-key", "username": "alice", "expires_days": 30,
+        }).json()
+        self.assertEqual(created_by_admin["username"], "alice")
+        self.assertIn("send_waypoint", created_by_admin["permissions"])
+
+        # Alice logs in and creates her own token, views her tokens (including token value), and updates expiration
+        self.login("alice", "password")
+        own = self.client.post("/api/auth/service-tokens", json={"name": "alice-self-key", "expires_days": 60}).json()
+        self.assertEqual(own["username"], "alice")
+        self.assertEqual(self.client.post("/api/auth/service-tokens", json={"name": "for-bob", "username": "bob"}).status_code, 403)
+
+        alice_tokens = self.client.get("/api/auth/service-tokens?include_token=true").json()["tokens"]
+        self.assertEqual([t["name"] for t in alice_tokens], ["alice-admin-key", "alice-self-key"])
+        self.assertEqual(alice_tokens[1]["token"], own["token"])
+
+        updated = self.client.put("/api/auth/service-tokens/alice-self-key", json={"expires_days": 120})
+        self.assertEqual(updated.status_code, 200)
+        new_token = updated.json()["token"]
+        self.assertNotEqual(new_token, own["token"])
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {own['token']}"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_token}"}).json()["username"], "alice")
+
+        # Bob cannot view, update, or delete Alice's tokens
+        self.login("bob", "password")
+        self.assertEqual(self.client.get("/api/auth/service-tokens?include_token=true").json()["tokens"], [])
+        self.assertEqual(self.client.put("/api/auth/service-tokens/alice-self-key", json={"expires_days": 10}).status_code, 403)
+        self.assertEqual(self.client.delete("/api/auth/service-tokens/alice-self-key").status_code, 403)
+
+        # Revoking a user-bound token does not delete the user account
+        self.login("alice", "password")
+        self.assertEqual(self.client.delete("/api/auth/service-tokens/alice-self-key").status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me").json()["username"], "alice")
+
     def test_command_draws_overlay_acks_and_attributes_the_caller(self):
         _, headers = self.make_token()
         with self.client.websocket_connect("/ws/ui") as ui:

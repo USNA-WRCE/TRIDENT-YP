@@ -1217,10 +1217,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           <button ref={messagesButtonRef} className="icon-button" title="Messages" onClick={() => setShowMessages((value) => !value)}>
             <MessageSquare size={19} />
           </button>
-          {currentUser?.permissions.includes("manage_users") && (
+          {!DEMO_MODE && currentUser && (
             <button
               className={showUserManagement ? "icon-button active" : "icon-button"}
-              title="User Management"
+              title={currentUser.permissions.includes("manage_users") ? "User & API Key Management" : "My Account & API Keys"}
               onClick={() => setShowUserManagement((value) => !value)}
             >
               <Users size={19} />
@@ -1262,9 +1262,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
 
       {showCameras && !DEMO_MODE && <CameraPanel cameras={axisCameras} detections={cameraDetections} onClose={() => setShowCameras(false)} />}
 
-      {showUserManagement && currentUser?.permissions.includes("manage_users") && (
+      {showUserManagement && currentUser && (
         <Suspense fallback={null}>
-          <UserManagement onClose={() => setShowUserManagement(false)} />
+          <UserManagement currentUser={currentUser} onClose={() => setShowUserManagement(false)} />
         </Suspense>
       )}
 
