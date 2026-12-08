@@ -62,6 +62,7 @@
         this.compositions = [];
         this.queryToken = 0;
         this.destroyed = false;
+        this.fitted = false;
         this.bounceTimer = null;
     }
 
@@ -70,12 +71,14 @@
         this.root = el('div', { style: 'position:relative;width:100%;height:100%;' });
         this.toolbar = el('div', { style: 'position:absolute;top:8px;left:50px;z-index:1000;background:rgba(20,20,20,0.88);color:#fff;padding:8px 10px;border-radius:6px;font:12px sans-serif;display:flex;gap:12px;align-items:center;' });
         this.select = el('select', { style: 'background:#222;color:#fff;border:1px solid #666;padding:2px 4px;' });
+        this.bordersCheckbox = el('input', { type: 'checkbox' });
         this.legendBar = el('div', { style: 'width:160px;height:10px;border-radius:2px;background:' + gradientCss() + ';' });
         this.legendMin = el('span', { text: '-' });
         this.legendMax = el('span', { text: '-' });
         this.legendUnits = el('span', { style: 'opacity:0.7;' });
         this.status = el('span', { style: 'opacity:0.7;' });
         this.toolbar.appendChild(el('label', { text: 'Overlay: ' }, [this.select]));
+        this.toolbar.appendChild(el('label', { text: 'Vehicle borders ' }, [this.bordersCheckbox]));
         this.toolbar.appendChild(el('span', { style: 'display:flex;gap:6px;align-items:center;' }, [this.legendMin, this.legendBar, this.legendMax, this.legendUnits]));
         this.toolbar.appendChild(this.status);
         this.mapElement = el('div', { style: 'position:absolute;inset:0;' });
@@ -92,6 +95,10 @@
         this.vehicleLayer = L.layerGroup().addTo(this.map);
 
         this.select.addEventListener('change', this.onSelect = function () { self.setField(self.select.value); });
+        this.bordersCheckbox.addEventListener('change', this.onBordersChange = function () {
+            var style = self.bordersCheckbox.checked ? { stroke: true, weight: 1.5 } : { stroke: false };
+            self.points.forEach(function (point) { point.marker.setStyle(style); });
+        });
         this.onBounds = function (bounds, isTick) {
             if (isTick) { return; }
             clearTimeout(self.bounceTimer);
@@ -143,7 +150,7 @@
         var changed = false;
         if (vehicleId && !this.vehicles.has(vehicleId)) {
             var color = VEHICLE_COLORS[this.vehicles.size % VEHICLE_COLORS.length];
-            var marker = L.circleMarker(DEFAULT_CENTER, { radius: 9, color: color, weight: 3, fillColor: '#fff', fillOpacity: 0.9 });
+            var marker = L.circleMarker(DEFAULT_CENTER, { radius: 6, color: color, weight: 1.5, fillColor: '#fff', fillOpacity: 0.9 });
             marker.bindTooltip(vehicleId, { permanent: true, direction: 'top', offset: [0, -8] });
             this.vehicles.set(vehicleId, { color: color, marker: marker, placed: false });
             changed = true;
@@ -232,11 +239,12 @@
         var vehicle = this.vehicles.get(point.vehicleId);
         var marker = L.circleMarker([point.lat, point.lon], {
             radius: 5,
-            weight: 2,
+            stroke: false,
             color: vehicle ? vehicle.color : '#fff',
             fillColor: this.colorFor(point.value),
-            fillOpacity: 0.85
+            fillOpacity: 0.9
         });
+        if (this.bordersCheckbox.checked) { marker.setStyle({ stroke: true, weight: 1.5 }); }
         marker.bindTooltip(this.describe(point));
         if (point.artifactUrl) { marker.bindPopup(this.describe(point)); }
         point.marker = marker;
@@ -260,7 +268,20 @@
         if (!vehicle.placed) {
             vehicle.placed = true;
             vehicle.marker.addTo(this.vehicleLayer);
-            if (this.points.length === 0) { this.map.setView([point.lat, point.lon], this.map.getZoom()); }
+        }
+    };
+
+    // Frames every data point and placed vehicle once, so the initial view shows all plotted data.
+    MapView.prototype.fitToData = function () {
+        if (this.fitted || !this.map) { return; }
+        var latlngs = this.points.map(function (p) { return [p.lat, p.lon]; });
+        this.vehicles.forEach(function (v) { if (v.placed) { latlngs.push(v.marker.getLatLng()); } });
+        if (latlngs.length === 0) { return; }
+        this.fitted = true;
+        if (latlngs.length === 1) {
+            this.map.setView(latlngs[0], this.map.getZoom());
+        } else {
+            this.map.fitBounds(L.latLngBounds(latlngs), { padding: [40, 40], maxZoom: 19 });
         }
     };
 
@@ -302,6 +323,7 @@
                     if (point && self.vehicles.has(point.vehicleId)) { self.addPoint(point); }
                 });
                 self.points.forEach(function (p) { self.moveVehicle(p); });
+                self.fitToData();
                 self.updateLegend();
             })
             .catch(function () { /* leave map empty */ });
@@ -322,6 +344,7 @@
                     if (!point) { return; }
                     self.addPoint(point);
                     self.moveVehicle(point);
+                    self.fitToData();
                 });
                 if (self.destroyed || self.selectedField !== field) { unsubscribe(); } else { self.unsubscribes.push(unsubscribe); }
             }).catch(function () { /* object not available */ });
@@ -338,6 +361,7 @@
         this.unsubscribes = [];
         this.releaseCompositions();
         if (this.select) { this.select.removeEventListener('change', this.onSelect); }
+        if (this.bordersCheckbox) { this.bordersCheckbox.removeEventListener('change', this.onBordersChange); }
         if (this.map) { this.map.remove(); this.map = null; }
         if (this.root && this.root.parentNode) { this.root.parentNode.removeChild(this.root); }
         this.points = [];
