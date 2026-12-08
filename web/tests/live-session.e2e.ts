@@ -100,3 +100,60 @@ test("live session retains admin permissions and returns to login when authentic
   expect(station.errors).toEqual([]);
   expect(station.unknownRequests).toEqual([]);
 });
+
+test("vehicle hover tooltip closes even if a marker update loses its mouseout", async ({ page }) => {
+  const station = await mockLiveStation(page, ["view_telemetry"], true);
+  await page.goto("./");
+  await expect.poll(() => station.sockets.length).toBeGreaterThan(0);
+
+  const socket = station.sockets[station.sockets.length - 1];
+  const vehicle = {
+    vehicle_id: "hover-boat",
+    vehicle_type: "usv",
+    connected: true,
+    last_seen: Date.now() / 1000,
+    position: { latitude: 38.9822, longitude: -76.4819, altitude: 0 },
+    heading: 0,
+  };
+  socket.send(JSON.stringify({ op: "vehicle_update", vehicle }));
+
+  const marker = page.locator('.vehicle-marker[title="hover-boat"]');
+  const tooltip = page.locator(".leaflet-tooltip .tooltip-data").filter({ hasText: "hover-boat" });
+  await marker.hover();
+  await expect(tooltip).toBeVisible();
+
+  socket.send(JSON.stringify({ op: "vehicle_update", vehicle: { ...vehicle, heading: 45 } }));
+  await expect(page.locator('.vehicle-marker[title="hover-boat"][style*="rotate(45deg)"]')).toBeVisible();
+  await expect(tooltip).toBeVisible();
+
+  // Model a mouseout lost when Leaflet replaces the marker's hovered contents.
+  await page.locator(".leaflet-container").dispatchEvent("mousemove", { clientX: 1, clientY: 1 });
+  await expect(tooltip).toHaveCount(0);
+
+  await page.mouse.move(10, 10);
+  await marker.hover();
+  await expect(tooltip).toBeVisible();
+  await page.mouse.move(10, 10);
+  await expect(tooltip).toHaveCount(0);
+
+  await marker.hover();
+  await expect(tooltip).toBeVisible();
+  const originalBox = await marker.boundingBox();
+  expect(originalBox).not.toBeNull();
+  socket.send(JSON.stringify({
+    op: "vehicle_update",
+    vehicle: { ...vehicle, position: { ...vehicle.position, longitude: -76.4809 } },
+  }));
+  await expect.poll(async () => (await marker.boundingBox())?.x).toBeGreaterThan(originalBox!.x + 5);
+  await expect(tooltip).toHaveCount(0);
+
+  await page.mouse.move(10, 10);
+  await page.locator(".leaflet-marker-icon").filter({ has: marker }).focus();
+  await expect(tooltip).toBeVisible();
+  socket.send(JSON.stringify({
+    op: "vehicle_update",
+    vehicle: { ...vehicle, heading: 90, position: { ...vehicle.position, longitude: -76.4809 } },
+  }));
+  await expect(page.locator('.vehicle-marker[title="hover-boat"][style*="rotate(90deg)"]')).toBeVisible();
+  await expect(tooltip).toBeVisible();
+});

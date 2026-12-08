@@ -47,6 +47,53 @@ class CommandNormalizationTests(unittest.TestCase):
             with self.assertRaises(CommandValidationError):
                 normalize_api_command(bad)
 
+    def test_ship_relative_circle_generates_the_existing_trajectory_shape(self):
+        command = normalize_api_command({
+            "type": "ship_relative_circle",
+            "ship_vehicle_id": "yp",
+            "radius_m": 10,
+            "waypoint_count": 4,
+            "altitude_m": 15,
+            "loop_count": 2,
+            "face_ship": True,
+            "hold_last_waypoint": True,
+        })
+
+        self.assertEqual(command["type"], "ship_relative_trajectory")
+        self.assertEqual(command["ship_vehicle_id"], "yp")
+        self.assertEqual(command["loop_count"], 2)
+        self.assertTrue(command["face_ship"])
+        self.assertTrue(command["hold_last_waypoint"])
+        points = command["local_waypoints"]
+        self.assertEqual(len(points), 4)
+        self.assertAlmostEqual(points[0]["x"], 0.0)
+        self.assertAlmostEqual(points[0]["y"], 10.0)
+        self.assertEqual(points[0]["z"], 15.0)
+        self.assertEqual(points[0]["yaw_deg"], 0.0)
+        self.assertAlmostEqual(points[1]["x"], 10.0)
+        self.assertAlmostEqual(points[1]["y"], 0.0)
+        self.assertAlmostEqual(points[2]["y"], -10.0)
+        self.assertAlmostEqual(points[3]["x"], -10.0)
+
+    def test_ship_relative_circle_rejects_out_of_range_parameters(self):
+        base = {"type": "ship_relative_circle", "ship_vehicle_id": "yp", "radius_m": 10}
+        invalid = (
+            {"radius_m": 0},
+            {"radius_m": 76},
+            {"waypoint_count": 2},
+            {"waypoint_count": 101},
+            {"waypoint_count": 3.5},
+            {"waypoint_count": True},
+            {"loop_count": 0},
+            {"loop_count": 101},
+            {"loop_count": 1.5},
+            {"altitude_m": -1},
+            {"face_ship": "yes"},
+        )
+        for override in invalid:
+            with self.subTest(override=override), self.assertRaises(CommandValidationError):
+                normalize_api_command({**base, **override})
+
 
 class DirectControlTests(unittest.TestCase):
     def setUp(self):
@@ -128,6 +175,45 @@ class VehicleAPITests(DatabaseTestCase):
         self.assertEqual(self.client.post("/api/auth/service-tokens", json={"name": "x"}, headers=headers).status_code, 403)
         self.assertEqual(self.client.post("/api/auth/login", json={"username": "svc-script", "password": "x"}).status_code, 401)
 
+    def test_user_bound_service_tokens_and_expiry_updates(self):
+        auth.create_user("alice", "password", "waypoint_command")
+        auth.create_user("bob", "password", "view_only")
+
+        # Admin creates a token bound to alice
+        created_by_admin = self.client.post("/api/auth/service-tokens", json={
+            "name": "alice-admin-key", "username": "alice", "expires_days": 30,
+        }).json()
+        self.assertEqual(created_by_admin["username"], "alice")
+        self.assertIn("send_waypoint", created_by_admin["permissions"])
+
+        # Alice logs in and creates her own token, views her tokens (including token value), and updates expiration
+        self.login("alice", "password")
+        own = self.client.post("/api/auth/service-tokens", json={"name": "alice-self-key", "expires_days": 60}).json()
+        self.assertEqual(own["username"], "alice")
+        self.assertEqual(self.client.post("/api/auth/service-tokens", json={"name": "for-bob", "username": "bob"}).status_code, 403)
+
+        alice_tokens = self.client.get("/api/auth/service-tokens?include_token=true").json()["tokens"]
+        self.assertEqual([t["name"] for t in alice_tokens], ["alice-admin-key", "alice-self-key"])
+        self.assertEqual(alice_tokens[1]["token"], own["token"])
+
+        updated = self.client.put("/api/auth/service-tokens/alice-self-key", json={"expires_days": 120})
+        self.assertEqual(updated.status_code, 200)
+        new_token = updated.json()["token"]
+        self.assertNotEqual(new_token, own["token"])
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {own['token']}"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_token}"}).json()["username"], "alice")
+
+        # Bob cannot view, update, or delete Alice's tokens
+        self.login("bob", "password")
+        self.assertEqual(self.client.get("/api/auth/service-tokens?include_token=true").json()["tokens"], [])
+        self.assertEqual(self.client.put("/api/auth/service-tokens/alice-self-key", json={"expires_days": 10}).status_code, 403)
+        self.assertEqual(self.client.delete("/api/auth/service-tokens/alice-self-key").status_code, 403)
+
+        # Revoking a user-bound token does not delete the user account
+        self.login("alice", "password")
+        self.assertEqual(self.client.delete("/api/auth/service-tokens/alice-self-key").status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me").json()["username"], "alice")
+
     def test_command_draws_overlay_acks_and_attributes_the_caller(self):
         _, headers = self.make_token()
         with self.client.websocket_connect("/ws/ui") as ui:
@@ -169,6 +255,60 @@ class VehicleAPITests(DatabaseTestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(ui.receive_json()["op"], "mission_plan_overlay")
         self.assertIn("uav-01", main.shared_mission_plans)
+
+    def test_circle_command_routes_as_ship_relative_trajectory(self):
+        _, headers = self.make_token(permission_level="mission_planning")
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            with self.client.websocket_connect("/ws/vehicle/yp-01") as ship:
+                ship.send_json({**TELEMETRY, "vehicle_type": "yp"})
+                self.assertEqual(ui.receive_json()["op"], "vehicle_update")
+                with self.client.websocket_connect("/ws/vehicle/uav-01") as vehicle:
+                    vehicle.send_json({**TELEMETRY, "vehicle_type": "uav"})
+                    self.assertEqual(ui.receive_json()["op"], "vehicle_update")
+                    response = self.client.post("/api/vehicles/uav-01/command", headers=headers, json={
+                        "type": "ship_relative_circle",
+                        "ship_vehicle_id": "yp-01",
+                        "radius_m": 10,
+                        "waypoint_count": 4,
+                        "altitude_m": 15,
+                    })
+
+                    self.assertEqual(response.status_code, 200, response.text)
+                    command = response.json()["ack"]["command"]
+                    self.assertEqual(command["type"], "ship_relative_trajectory")
+                    self.assertEqual(len(command["local_waypoints"]), 4)
+                    self.assertEqual(ui.receive_json()["op"], "ship_relative_plan_overlay")
+                    ui.receive_json()
+                    forwarded = vehicle.receive_json()
+                    self.assertEqual(forwarded["command"]["type"], "ship_relative_trajectory")
+                    self.assertEqual(len(forwarded["command"]["local_waypoints"]), 4)
+
+    def test_circle_ui_command_is_normalized_before_routing(self):
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            with self.client.websocket_connect("/ws/vehicle/yp-01") as ship:
+                ship.send_json({**TELEMETRY, "vehicle_type": "yp"})
+                self.assertEqual(ui.receive_json()["op"], "vehicle_update")
+                with self.client.websocket_connect("/ws/vehicle/uav-01") as vehicle:
+                    vehicle.send_json({**TELEMETRY, "vehicle_type": "uav"})
+                    self.assertEqual(ui.receive_json()["op"], "vehicle_update")
+                    ui.send_json({
+                        "op": "command",
+                        "vehicle_id": "uav-01",
+                        "command": {
+                            "type": "ship_relative_circle",
+                            "ship_vehicle_id": "yp-01",
+                            "radius_m": 10,
+                            "waypoint_count": 4,
+                        },
+                    })
+
+                    self.assertEqual(ui.receive_json()["op"], "ship_relative_plan_overlay")
+                    ack = ui.receive_json()
+                    self.assertEqual(ack["command"]["type"], "ship_relative_trajectory")
+                    forwarded = vehicle.receive_json()
+                    self.assertEqual(forwarded["command"]["type"], "ship_relative_trajectory")
 
     def test_error_responses(self):
         _, headers = self.make_token(permission_level="view_only")

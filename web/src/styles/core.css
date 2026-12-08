@@ -477,9 +477,100 @@
   align-items: center;
 }
 
+.user-management-row.single-user-row {
+  grid-template-columns: minmax(90px, 1fr) minmax(120px, 1.2fr) minmax(160px, 1.4fr);
+}
+
 .user-create-form {
   padding-bottom: 12px;
   border-bottom: 1px solid #e2e8f0;
+}
+
+.user-tokens-drawer-body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e2e8f0;
+}
+
+.user-token-inline-form {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.2fr) minmax(145px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.token-expiry-inputs {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.created-token-banner {
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid #0f766e;
+  border-radius: 6px;
+  background: #f0fdfa;
+  color: #134e4a;
+  font-size: 12px;
+}
+
+.created-token-banner-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.created-token-value-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.created-token-value-row input {
+  font-family: monospace;
+  font-size: 12px;
+  background: #fff;
+}
+
+.token-management-card {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #fff;
+  color: #1e293b;
+  font-size: 13px;
+}
+
+.token-management-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.token-edit-expiry-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.token-edit-expiry-row select,
+.token-edit-expiry-row input {
+  width: auto;
+  flex: 1 1 130px;
+}
+
+.token-meta {
+  color: #64748b;
+  font-size: 12px;
 }
 
 .user-management-panel input,
@@ -591,11 +682,14 @@
 
 @media (max-width: 640px) {
   .user-create-form,
-  .user-management-row {
+  .user-token-inline-form,
+  .user-management-row,
+  .user-management-row.single-user-row {
     grid-template-columns: 1fr 1fr;
   }
 
-  .user-create-form .user-command-button {
+  .user-create-form .user-command-button,
+  .user-token-inline-form .user-command-button {
     grid-column: span 2;
   }
 
@@ -1301,7 +1395,7 @@
   width: 54px;
   height: 70px;
   color: #ffffff;
-  filter: drop-shadow(0 8px 9px rgba(15, 23, 32, 0.35));
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.75)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
   transform-origin: 50% 50%;
 }
 
@@ -1310,7 +1404,7 @@
   left: 10px;
   width: 27px;
   height: 35px;
-  filter: drop-shadow(0 4px 5px rgba(15, 23, 32, 0.35));
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.75)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
 }
 
 .vehicle-marker svg {
@@ -2001,4 +2095,14 @@
     line-height: 1;
   }
 }
+}
+
+/* Shared drop shadow so map overlays stay readable on any basemap */
+.leaflet-overlay-pane svg {
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.75)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
+}
+
+.waypoint-crosshair,
+.mission-waypoint-dot {
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.75)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
 }

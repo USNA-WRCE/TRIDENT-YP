@@ -354,6 +354,77 @@ export async function deleteUser(username: string): Promise<void> {
   await authApiResponse(response);
 }
 
+export interface ServiceTokenRecord {
+  name: string;
+  username: string;
+  created_by: string | null;
+  created_at: string | null;
+  expires_at: string | null;
+  revoked: boolean;
+  token?: string;
+}
+
+export interface CreatedServiceToken {
+  ok: boolean;
+  message: string;
+  token: string;
+  username: string;
+  permissions: string[];
+  expires_at: string | null;
+}
+
+export async function listServiceTokens(includeToken = true): Promise<ServiceTokenRecord[]> {
+  const url = includeToken ? "/api/auth/service-tokens?include_token=true" : "/api/auth/service-tokens";
+  const response = await apiFetch(url, { headers: getAuthHeaders() });
+  await authApiResponse(response);
+  const payload = await response.json();
+  return payload.tokens ?? [];
+}
+
+export async function createServiceToken(
+  name: string,
+  options: {
+    username?: string;
+    permissionLevel?: PermissionLevel;
+    expiresDays: number;
+  },
+): Promise<CreatedServiceToken> {
+  const body: Record<string, unknown> = {
+    name,
+    expires_days: options.expiresDays,
+  };
+  if (options.username) {
+    body.username = options.username;
+  } else if (options.permissionLevel) {
+    body.permission_level = options.permissionLevel;
+  }
+  const response = await apiFetch("/api/auth/service-tokens", {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: JSON.stringify(body),
+  });
+  await authApiResponse(response);
+  return response.json();
+}
+
+export async function updateServiceToken(name: string, expiresDays: number): Promise<ServiceTokenRecord> {
+  const response = await apiFetch(`/api/auth/service-tokens/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ expires_days: expiresDays }),
+  });
+  await authApiResponse(response);
+  return response.json();
+}
+
+export async function revokeServiceToken(name: string): Promise<void> {
+  const response = await apiFetch(`/api/auth/service-tokens/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+    headers: getAuthHeaders(),
+  });
+  await authApiResponse(response);
+}
+
 // ===== Settings and configuration =====
 
 export function fetchSettings(): Promise<ServerSettings> {

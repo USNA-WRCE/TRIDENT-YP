@@ -239,31 +239,55 @@ MAX_SERVICE_TOKEN_DAYS = 3650
 
 
 def create_service_token(
-    name: str, created_by: Optional[str], permissions: Set[str], expires_days: int,
-) -> tuple[bool, str, Optional[str], Optional[datetime]]:
-    """Create a service-account user and a revocable long-lived token. Returns (ok, message, token, expires_at)."""
+    name: str,
+    created_by: Optional[str],
+    permissions: Optional[Set[str]] = None,
+    expires_days: int = 365,
+    owner_username: Optional[str] = None,
+) -> tuple[bool, str, Optional[str], Optional[datetime], Optional[str], list[str]]:
+    """Create a revocable long-lived token (either tied to an existing user or a new svc-<name> account).
+    Returns (ok, message, token, expires_at, username, permissions_list).
+    """
     if not SERVICE_TOKEN_NAME_PATTERN.match(name):
-        return False, "name must be 1-40 characters of letters, digits, '_' or '-'", None, None
-    invalid = permissions - VALID_PERMISSIONS
-    if invalid:
-        return False, f"Invalid permissions: {', '.join(sorted(invalid))}", None, None
+        return False, "name must be 1-40 characters of letters, digits, '_' or '-'", None, None, None, []
     if not 1 <= expires_days <= MAX_SERVICE_TOKEN_DAYS:
-        return False, f"expires_days must be between 1 and {MAX_SERVICE_TOKEN_DAYS}", None, None
+        return False, f"expires_days must be between 1 and {MAX_SERVICE_TOKEN_DAYS}", None, None, None, []
 
-    username = f"{SERVICE_USER_PREFIX}{name}"
     session = get_db_session()
     try:
         stale = session.query(ServiceToken).filter_by(name=name, revoked=True).first()
         if stale:
             session.delete(stale)
             session.flush()
-        if session.query(ServiceToken).filter_by(name=name).first() or session.query(User).filter_by(username=username).first():
-            return False, f"Service account '{name}' already exists", None, None
-        user = User(username=username, password_hash=hash_password(secrets.token_urlsafe(48)), active=True)
-        session.add(user)
-        session.flush()
-        for permission in sorted(permissions):
-            session.add(UserPermission(user_id=user.id, permission=permission))
+        if session.query(ServiceToken).filter_by(name=name).first():
+            return False, f"Service account '{name}' already exists", None, None, None, []
+
+        if owner_username:
+            user = (
+                session.query(User)
+                .options(selectinload(User.permissions))
+                .filter_by(username=owner_username)
+                .first()
+            )
+            if not user:
+                return False, f"User '{owner_username}' not found", None, None, None, []
+            username = user.username
+            granted_list = sorted(p.permission for p in user.permissions)
+        else:
+            granted = permissions or set()
+            invalid = granted - VALID_PERMISSIONS
+            if invalid:
+                return False, f"Invalid permissions: {', '.join(sorted(invalid))}", None, None, None, []
+            username = f"{SERVICE_USER_PREFIX}{name}"
+            if session.query(User).filter_by(username=username).first():
+                return False, f"Service account '{name}' already exists", None, None, None, []
+            user = User(username=username, password_hash=hash_password(secrets.token_urlsafe(48)), active=True)
+            session.add(user)
+            session.flush()
+            for permission in sorted(granted):
+                session.add(UserPermission(user_id=user.id, permission=permission))
+            granted_list = sorted(granted)
+
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(days=expires_days)
         jti = secrets.token_urlsafe(24)
@@ -273,20 +297,41 @@ def create_service_token(
             {"sub": username, "typ": "service", "iat": now, "exp": expires_at, "jti": jti},
             JWT_SECRET, algorithm=JWT_ALGORITHM,
         )
-        return True, f"Service account '{username}' created", token, expires_at
+        return True, f"Service account '{username}' created", token, expires_at, username, granted_list
     except Exception as error:
         session.rollback()
-        return False, f"Error creating service token: {error}", None, None
+        return False, f"Error creating service token: {error}", None, None, None, []
     finally:
         session.close()
 
 
-def list_service_tokens() -> list[dict]:
-    """List service tokens (never the token values)."""
+def _encode_service_token(record: ServiceToken) -> str:
+    """Deterministically reconstruct the JWT string for a stored ServiceToken."""
+    iat = record.created_at
+    if iat and iat.tzinfo is None:
+        iat = iat.replace(tzinfo=timezone.utc)
+    exp = record.expires_at
+    if exp and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    return jwt.encode(
+        {"sub": record.username, "typ": "service", "iat": iat, "exp": exp, "jti": record.jti},
+        JWT_SECRET, algorithm=JWT_ALGORITHM,
+    )
+
+
+def list_service_tokens(for_username: Optional[str] = None, include_token: bool = False) -> list[dict]:
+    """List service tokens. Optionally filter to a single owner and/or include reconstructed token values."""
     session = get_db_session()
     try:
-        return [
-            {
+        query = session.query(ServiceToken)
+        if for_username:
+            query = query.filter(
+                (ServiceToken.username == for_username) | (ServiceToken.created_by == for_username)
+            )
+        records = query.order_by(ServiceToken.created_at).all()
+        items = []
+        for record in records:
+            entry = {
                 "name": record.name,
                 "username": record.username,
                 "created_by": record.created_by,
@@ -294,23 +339,73 @@ def list_service_tokens() -> list[dict]:
                 "expires_at": record.expires_at.isoformat() if record.expires_at else None,
                 "revoked": record.revoked,
             }
-            for record in session.query(ServiceToken).order_by(ServiceToken.created_at).all()
-        ]
+            if include_token and not record.revoked:
+                entry["token"] = _encode_service_token(record)
+            items.append(entry)
+        return items
     finally:
         session.close()
 
 
-def revoke_service_token(name: str) -> tuple[bool, str]:
-    """Revoke a service token and remove its service-account user."""
+def update_service_token(
+    name: str,
+    expires_days: int,
+    caller_username: str,
+    is_admin: bool,
+) -> tuple[bool, str, Optional[dict]]:
+    """Update a service token's expiration and rotate its JWT so the new expiry takes effect."""
+    if not 1 <= expires_days <= MAX_SERVICE_TOKEN_DAYS:
+        return False, f"expires_days must be between 1 and {MAX_SERVICE_TOKEN_DAYS}", None
+
+    session = get_db_session()
+    try:
+        record = session.query(ServiceToken).filter_by(name=name, revoked=False).first()
+        if not record:
+            return False, f"Service token '{name}' not found", None
+        if not is_admin and record.username != caller_username and record.created_by != caller_username:
+            return False, "insufficient permissions", None
+
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(days=expires_days)
+        record.created_at = now
+        record.expires_at = expires_at
+        record.jti = secrets.token_urlsafe(24)
+        session.commit()
+        token = _encode_service_token(record)
+        return True, f"Service token '{name}' updated", {
+            "name": record.name,
+            "username": record.username,
+            "created_by": record.created_by,
+            "created_at": record.created_at.isoformat() if record.created_at else None,
+            "expires_at": record.expires_at.isoformat() if record.expires_at else None,
+            "revoked": record.revoked,
+            "token": token,
+        }
+    except Exception as error:
+        session.rollback()
+        return False, f"Error updating service token: {error}", None
+    finally:
+        session.close()
+
+
+def revoke_service_token(
+    name: str,
+    caller_username: Optional[str] = None,
+    is_admin: bool = True,
+) -> tuple[bool, str]:
+    """Revoke a service token and remove its standalone service-account user if applicable."""
     session = get_db_session()
     try:
         record = session.query(ServiceToken).filter_by(name=name, revoked=False).first()
         if not record:
             return False, f"Service token '{name}' not found"
+        if not is_admin and record.username != caller_username and record.created_by != caller_username:
+            return False, "insufficient permissions"
         record.revoked = True
-        user = session.query(User).filter_by(username=record.username).first()
-        if user:
-            session.delete(user)
+        if record.username == f"{SERVICE_USER_PREFIX}{record.name}":
+            user = session.query(User).filter_by(username=record.username).first()
+            if user:
+                session.delete(user)
         session.commit()
         return True, f"Service token '{name}' revoked"
     except Exception as error:
@@ -362,6 +457,8 @@ def delete_user(username: str) -> tuple[bool, str]:
         if not user:
             return False, f"User '{username}' not found"
         
+        for record in session.query(ServiceToken).filter_by(username=username, revoked=False).all():
+            record.revoked = True
         session.delete(user)
         session.commit()
         return True, f"User '{username}' deleted"

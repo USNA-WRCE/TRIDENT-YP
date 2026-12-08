@@ -29,6 +29,7 @@ yp.goto("blueboat-1", 38.98, -76.48)      # altitude defaults to the vehicle's c
 yp.rtb("apache-1")
 yp.mission("apache-1", lats, lons, alts)  # absolute mission from parallel arrays
 yp.ship_relative_mission("apache-1", "yp-1", x_m=[0, 20], y_m=[30, 30], z_m=15, loops=2)
+yp.ship_relative_circle("apache-1", "yp-1", radius_m=30, waypoint_count=12, altitude_m=15, loops=2)
 yp.search_grid("apache-1", 38.98, -76.48, grid_size_m=200)
 yp.set_mode("blueboat-1", "GUIDED")
 yp.set_velocity("blueboat-1", speed_ms=2.0, heading_deg=270)
