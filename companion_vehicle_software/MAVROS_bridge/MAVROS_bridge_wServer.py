@@ -443,6 +443,8 @@ class Bridge:
             msg = payload.get("msg", {})
 
             system_status["last_hb_time"] = time.time()
+            system_status["ros_connected"] = True
+            system_status["ros_status"] = "Connected"
             self.update_telemetry_status(topic, msg)
             if isinstance(msg, dict):
                 self.ingest(topic, msg)

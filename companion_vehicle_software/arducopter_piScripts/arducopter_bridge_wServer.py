@@ -341,7 +341,7 @@ async def handle_index(request):
     return web.Response(text=html, content_type="text/html")
 
 async def handle_status_api(request):
-    if time.time() - system_status["last_hb_time"] > 4.0:
+    if system_status["last_hb_time"] > 0 and time.time() - system_status["last_hb_time"] > 4.0:
         system_status["cube_connected"] = False
         system_status["cube_status"] = "Heartbeat Lost"
     return web.json_response(system_status)
@@ -775,6 +775,7 @@ async def telemetry_loop(current_config: dict) -> None:
 
     system_status["cube_status"] = "Connecting..."
     system_status["cube_connected"] = False
+    system_status["last_hb_time"] = 0
 
     ws = None  # declared here so the finally block can always close it
     try:
@@ -787,6 +788,8 @@ async def telemetry_loop(current_config: dict) -> None:
             if not msg:
                 await asyncio.sleep(0.5)
                 
+        master.target_system = msg.get_srcSystem()
+        master.target_component = msg.get_srcComponent()
         system_status["cube_connected"] = True
         system_status["cube_status"] = "Connected"
         system_status["last_hb_time"] = time.time()
@@ -894,33 +897,33 @@ async def telemetry_loop(current_config: dict) -> None:
                     system_status["ws_status"] = "Disconnected"
 
             # --- 3. Read MAVLink (Always runs) ---
-            msg = None
-            if not _sar_mission_lock.locked():
-                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE"], blocking=False)
-
-            now = time.time()
-            if system_status["cube_connected"] and (now - system_status["last_hb_time"] > 5.0):
-                print("\n[WARNING] Heartbeat timeout or socket dead. Forcing reconnect...")
-                reconnect_event.set()
-                break
-
+            mission_busy = _sar_mission_lock.locked()
             telemetry_sample = None
-            if msg is not None:
+            received = 0
+            while not mission_busy and received < 20:
+                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE"], blocking=False)
+                if msg is None:
+                    break
+                received += 1
+                now = time.time()
+                system_status["last_hb_time"] = now
+                system_status["cube_connected"] = True
+                system_status["cube_status"] = "Connected"
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
-                    system_status["last_hb_time"] = now
-                    armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                    # if _armed_state and not armed:
-                    #     print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
-                    #     threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
-                    _armed_state = armed
-                    try:
-                        system_status["flight_mode"] = master.flightmode
-                    except Exception: pass
-                    if not armed:
-                        behavior_tracker.set(BEHAVIOR_IDLE)
-                    else:
-                        behavior_tracker.observe_mode(system_status["flight_mode"])
+                    if msg.get_srcSystem() == master.target_system and msg.get_srcComponent() == master.target_component:
+                        armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                        # if _armed_state and not armed:
+                        #     print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
+                        #     threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
+                        _armed_state = armed
+                        try:
+                            system_status["flight_mode"] = master.flightmode
+                        except Exception: pass
+                        if not armed:
+                            behavior_tracker.set(BEHAVIOR_IDLE)
+                        else:
+                            behavior_tracker.observe_mode(system_status["flight_mode"])
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
                     system_status["gps_status"] = get_gps_fix_label(getattr(msg, "fix_type", 0))
                     system_status["satellites"] = getattr(msg, "satellites_visible", 0)
@@ -939,7 +942,18 @@ async def telemetry_loop(current_config: dict) -> None:
                     telemetry_sample = (lat, lon, alt, heading)
                 elif msg_type == "EXTENDED_SYS_STATE":
                     _landed_state = msg.landed_state
-            else:
+
+            now = time.time()
+            if mission_busy:
+                system_status["last_hb_time"] = now
+                system_status["cube_connected"] = True
+                system_status["cube_status"] = "Connected"
+            elif system_status["last_hb_time"] > 0 and (now - system_status["last_hb_time"] > 5.0):
+                print("\n[WARNING] Heartbeat timeout or socket dead. Forcing reconnect...")
+                reconnect_event.set()
+                break
+
+            if telemetry_sample is None:
                 telemetry_sample = _snapshot_sar_telemetry()
                 if telemetry_sample is not None: _update_vehicle_state(*telemetry_sample)
 

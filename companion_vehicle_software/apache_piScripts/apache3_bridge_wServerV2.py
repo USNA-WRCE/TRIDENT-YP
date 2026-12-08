@@ -327,7 +327,7 @@ async def handle_index(request):
     return web.Response(text=html, content_type="text/html")
 
 async def handle_status_api(request):
-    if time.time() - system_status["last_hb_time"] > 4.0:
+    if system_status["last_hb_time"] > 0 and time.time() - system_status["last_hb_time"] > 4.0:
         system_status["cube_connected"] = False
         system_status["cube_status"] = "Heartbeat Lost"
     return web.json_response(system_status)
@@ -653,6 +653,7 @@ async def telemetry_loop(current_config: dict) -> None:
 
     system_status["cube_status"] = "Connecting..."
     system_status["cube_connected"] = False
+    system_status["last_hb_time"] = 0
 
     ws = None
     try:
@@ -666,6 +667,8 @@ async def telemetry_loop(current_config: dict) -> None:
             if not msg:
                 await asyncio.sleep(0.5)
 
+        master.target_system = msg.get_srcSystem()
+        master.target_component = msg.get_srcComponent()
         system_status["cube_connected"] = True
         system_status["cube_status"] = "Connected"
         system_status["last_hb_time"] = time.time()
@@ -788,27 +791,25 @@ async def telemetry_loop(current_config: dict) -> None:
                     print(f"[WS] Connection dropped: {e}")
                     ws = None
                     system_status["ws_connected"] = False
-                    system_status["ws_status"] = "Disconnected"
-
-            # --- 3. Read MAVLink ---
-            msg = None
-            if not _sar_mission_lock.locked():
-                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
-
-            now = time.time()
-            if system_status["cube_connected"] and (now - system_status["last_hb_time"] > 5.0):
-                reconnect_event.set()
-                break
-
+             ission_busy = _sar_mission_lock.locked()
             telemetry_sample = None
-            if msg is not None:
+            received = 0
+            while not mission_busy and received < 20:
+                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
+                if msg is None:
+                    break
+                received += 1
+                now = time.time()
+                system_status["last_hb_time"] = now
+                system_status["cube_connected"] = True
+                system_status["cube_status"] = "Connected"
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
-                    system_status["last_hb_time"] = now
-                    custom_mode_val = getattr(msg, "custom_mode", 0)
-                    mode_names = {0: "MANUAL", 4: "HOLD", 10: "AUTO", 11: "RTL", 12: "LOITER", 15: "GUIDED"}
-                    system_status["flight_mode"] = mode_names.get(custom_mode_val, f"MODE_{custom_mode_val}")
-                    behavior_tracker.observe_mode(system_status["flight_mode"], guided_modes=("AUTO", "GUIDED"))
+                    if msg.get_srcSystem() == master.target_system and msg.get_srcComponent() == master.target_component:
+                        custom_mode_val = getattr(msg, "custom_mode", 0)
+                        mode_names = {0: "MANUAL", 4: "HOLD", 10: "AUTO", 11: "RTL", 12: "LOITER", 15: "GUIDED"}
+                        system_status["flight_mode"] = mode_names.get(custom_mode_val, f"MODE_{custom_mode_val}")
+                        behavior_tracker.observe_mode(system_status["flight_mode"], guided_modes=("AUTO", "GUIDED"))
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
                     system_status["gps_status"] = get_gps_fix_label(getattr(msg, "fix_type", 0))
                     system_status["satellites"] = getattr(msg, "satellites_visible", 0)
@@ -826,6 +827,18 @@ async def telemetry_loop(current_config: dict) -> None:
                         _vehicle_state["heading_deg"] = heading
                         _vehicle_state["vn_ms"] = getattr(msg, "vx", 0) / 100.0
                         _vehicle_state["ve_ms"] = getattr(msg, "vy", 0) / 100.0
+                        _vehicle_state["stamp"] = now
+                    _check_search_grid_complete(lat, lon)
+                    telemetry_sample = (lat, lon, heading)
+
+            now = time.time()
+            if mission_busy:
+                system_status["last_hb_time"] = now
+                system_status["cube_connected"] = True
+                system_status["cube_status"] = "Connected"
+            elif system_status["last_hb_time"] > 0 and (now - system_status["last_hb_time"] > 5.0):
+                reconnect_event.set()
+                breakmsg, "vy", 0) / 100.0
                         _vehicle_state["stamp"] = now
                     _check_search_grid_complete(lat, lon)
                     telemetry_sample = (lat, lon, heading)
