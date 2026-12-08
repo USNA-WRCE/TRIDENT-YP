@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -20,9 +21,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import sar_missions
+from RTK_Depth_reader import parse_chcgd, verify_checksum
+from yp_common.geometry import (
+    destination_point as _destination_point,
+    north_east_delta_m as _north_east_delta_m,
+    relative_waypoint_to_global as _relative_waypoint_to_global,
+)
 from yp_common.telemetry import (
+    BEHAVIOR_ABSOLUTE_MISSION,
     BEHAVIOR_IDLE,
+    BEHAVIOR_MOB_SEARCH,
     BEHAVIOR_RETURN_TO_BOAT,
+    BEHAVIOR_SEARCH_GRID,
+    BEHAVIOR_SHIP_RELATIVE,
     BehaviorTracker,
     behavior_for_command,
     build_telemetry,
@@ -63,6 +74,8 @@ DEFAULT_CONFIG = {
     "mavlink_baud": int(os.getenv("MAVLINK_BAUD", "115200")),
     "send_hz": float(os.getenv("SEND_HZ", "5")),
     "video_url": os.getenv("VIDEO_URL", ""),
+    "hydro_ip": os.getenv("HYDRO_IP", "192.168.53.254"),
+    "hydro_port": int(os.getenv("HYDRO_PORT", "30001")),
     "web_port": 8880,  # Uses 8880 to avoid conflict with local GCS Docker container on 8080
 }
 
@@ -83,8 +96,65 @@ system_status = {
     "satellites": 0,
     "last_hb_time": 0,
     "behavior": BEHAVIOR_IDLE,
+    "water_depth_m": None,
 }
 behavior_tracker = BehaviorTracker(on_change=lambda behavior: system_status.__setitem__("behavior", behavior))
+
+_hydro_last_sample = 0.0
+_HYDRO_TIMEOUT_S = 10.0
+_HYDRO_RETRY_S = 5.0
+
+
+def _fresh_water_depth():
+    if time.monotonic() - _hydro_last_sample > _HYDRO_TIMEOUT_S:
+        return None
+    return system_status["water_depth_m"]
+
+
+async def hydrographic_loop():
+    global _hydro_last_sample
+
+    while True:
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(config["hydro_ip"], int(config["hydro_port"])), timeout=5.0
+            )
+            buffer = bytearray()
+            while True:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=_HYDRO_TIMEOUT_S)
+                if not chunk:
+                    raise ConnectionError("Hydrographic stream closed")
+                buffer.extend(chunk)
+                while b"\n" in buffer:
+                    raw_line, _, remainder = buffer.partition(b"\n")
+                    buffer = bytearray(remainder)
+                    start = raw_line.rfind(b"$")
+                    if start < 0:
+                        continue
+                    line = raw_line[start:].strip().decode("ascii", errors="ignore")
+                    if not verify_checksum(line):
+                        continue
+                    parts = line.split("*", 1)[0].split(",")
+                    if len(parts) < 3 or not parts[2]:
+                        continue
+                    record = parse_chcgd(parts)
+                    if record and math.isfinite(record["depth_m"]):
+                        system_status["water_depth_m"] = record["depth_m"]
+                        _hydro_last_sample = time.monotonic()
+                if len(buffer) > 65536:
+                    buffer.clear()
+        except (OSError, asyncio.TimeoutError, ValueError) as exc:
+            print(f"[HYDRO] Stream unavailable: {exc}")
+        finally:
+            system_status["water_depth_m"] = None
+            _hydro_last_sample = 0.0
+            if writer is not None:
+                writer.close()
+                with contextlib.suppress(OSError):
+                    await writer.wait_closed()
+        await asyncio.sleep(_HYDRO_RETRY_S)
+
 
 # --- RC OVERRIDE WATCHDOG VARIABLES ---
 _last_rc_cmd_time = 0.0
@@ -102,6 +172,7 @@ CUSTOM_MODE_LOITER = 12
 CUSTOM_MODE_GUIDED = 15
 
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "3.0"))  # 3m arrival threshold
+SHIP_STATE_TIMEOUT_S = float(os.getenv("SHIP_STATE_TIMEOUT_S", "3.0"))
 EARTH_RADIUS_M = 6_378_137.0
 
 _sar_mission_lock = threading.Lock()
@@ -110,12 +181,44 @@ _sar_stop_event = threading.Event()
 _vehicle_state_lock = threading.Lock()
 _vehicle_state = {"lat": None, "lon": None, "alt": 0.0, "heading_deg": None, "vn_ms": 0.0, "ve_ms": 0.0, "stamp": 0.0}
 
-# --- SEQUENTIAL WAYPOINT GUIDANCE STATE THREADING ---
+# --- SHIP (YP) STATE TRACKING FOR MOVING TARGET / RTB ---
+_ship_state_lock = threading.Lock()
+_ship_state = {
+    "vehicle_id": None,
+    "lat": None,
+    "lon": None,
+    "alt": 0.0,
+    "heading_deg": None,
+    "vn_ms": 0.0,
+    "ve_ms": 0.0,
+    "stamp": 0.0,
+}
+
+# --- SEQUENTIAL & MOVING-TARGET GUIDANCE STATE THREADING ---
 _guidance_thread: threading.Thread | None = None
 _guidance_stop_event = threading.Event()
 _guidance_lock = threading.Lock()
-_active_waypoints: list[tuple[float, float]] = []
-_active_command_type: str = "waypoint"
+_guidance_state: dict[str, Any] = {
+    "mode": "idle",  # "waypoints" | "track" | "heading_speed"
+    "cmd_type": "waypoint",
+    "waypoints": [],
+    # Moving / dynamic target parameters
+    "target_lat": None,
+    "target_lon": None,
+    "target_vn": 0.0,
+    "target_ve": 0.0,
+    "target_stamp": 0.0,
+    "hold_target": False,
+    "arrival_radius_m": SAR_ARRIVAL_RADIUS_M,
+    # Ship-relative dynamic tracking parameters
+    "ship_vehicle_id": None,
+    "local_waypoints": [],
+    "loop_count": 1,
+    "hold_last_waypoint": False,
+    # Direct heading & speed command parameters
+    "target_hdg_deg": 0.0,
+    "target_spd_ms": 0.0,
+}
 
 
 # --- CONFIG MANAGEMENT & WEB SERVER ---
@@ -186,6 +289,10 @@ HTML_TEMPLATE = """
             <div class="diag-item">
                 <div class="diag-label">Behavior</div>
                 <div class="diag-value" id="behavior" style="color: #a78bfa;">idle</div>
+            </div>
+            <div class="diag-item">
+                <div class="diag-label">Water Depth</div>
+                <div class="diag-value" id="water_depth">Unavailable</div>
             </div>
         </div>
     </div>
@@ -287,6 +394,7 @@ HTML_TEMPLATE = """
 
                 document.getElementById('flight_mode').innerText = data.flight_mode;
                 document.getElementById('behavior').innerText = data.behavior.replace(/_/g, ' ');
+                document.getElementById('water_depth').innerText = data.water_depth_m == null ? 'Unavailable' : `${{data.water_depth_m.toFixed(2)}} m`;
                 
                 const gpsText = data.gps_status + (data.satellites > 0 ? ` (${{data.satellites}} Sats)` : '');
                 document.getElementById('gps_status').innerText = gpsText;
@@ -329,7 +437,7 @@ async def handle_status_api(request):
     if time.time() - system_status["last_hb_time"] > 4.0:
         system_status["cube_connected"] = False
         system_status["cube_status"] = "Heartbeat Lost"
-    return web.json_response(system_status)
+    return web.json_response({**system_status, "water_depth_m": _fresh_water_depth()})
 
 
 async def handle_mode_api(request):
@@ -380,6 +488,170 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", config.get("web_port", 8880))
     await site.start()
     print(f"Web interface running at http://0.0.0.0:{config.get('web_port', 8880)}")
+
+
+# --- SHIP STATE LISTENER (FOR MOVING SHIP TRACKING & RTB) ---
+
+def _ui_ws_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    marker = "/ws/vehicle"
+    if marker in base:
+        return f"{base.split(marker, 1)[0]}/ws/ship_state"
+    return base
+
+
+def _update_ship_state(vehicle: dict) -> None:
+    pos = vehicle.get("position") or {}
+    lat, lon = pos.get("latitude"), pos.get("longitude")
+    if lat is None or lon is None:
+        return
+    stamp = float(vehicle.get("last_seen") or time.time())
+    with _ship_state_lock:
+        prev_lat = _ship_state.get("lat")
+        prev_lon = _ship_state.get("lon")
+        prev_stamp = float(_ship_state.get("stamp") or 0.0)
+        vn_ms = float(_ship_state.get("vn_ms") or 0.0)
+        ve_ms = float(_ship_state.get("ve_ms") or 0.0)
+        same_ship = _ship_state.get("vehicle_id") == vehicle.get("vehicle_id")
+        if not same_ship:
+            vn_ms, ve_ms = 0.0, 0.0
+        elif prev_lat is not None and prev_lon is not None and stamp > prev_stamp:
+            north_m, east_m = _north_east_delta_m(float(prev_lat), float(prev_lon), float(lat), float(lon))
+            dt = stamp - prev_stamp
+            if dt > 0:
+                vn_ms, ve_ms = north_m / dt, east_m / dt
+        _ship_state.update({
+            "vehicle_id": vehicle.get("vehicle_id"),
+            "lat": float(lat),
+            "lon": float(lon),
+            "alt": float(pos.get("altitude", 0.0)),
+            "heading_deg": float(vehicle.get("heading")) % 360.0 if vehicle.get("heading") is not None else _ship_state.get("heading_deg"),
+            "vn_ms": vn_ms,
+            "ve_ms": ve_ms,
+            "stamp": stamp,
+        })
+
+
+def _snapshot_ship_state(expected_vehicle_id: str | None = None) -> dict | None:
+    with _ship_state_lock:
+        if expected_vehicle_id and _ship_state.get("vehicle_id") != expected_vehicle_id:
+            return None
+        if _ship_state.get("lat") is None or _ship_state.get("lon") is None:
+            return None
+        return dict(_ship_state)
+
+
+def _ship_state_is_fresh(ship_state: dict | None) -> bool:
+    if not ship_state:
+        return False
+    return (time.time() - float(ship_state.get("stamp") or 0.0)) <= SHIP_STATE_TIMEOUT_S
+
+
+async def ship_state_listener_loop(server_ws_url: str) -> None:
+    ui_ws_url = _ui_ws_url(server_ws_url)
+    while True:
+        try:
+            async with websockets.connect(ui_ws_url, ping_interval=10, ping_timeout=10) as ws:
+                print(f"[INFO] Ship-state listener connected to {ui_ws_url}", flush=True)
+                async for raw_message in ws:
+                    try:
+                        message = json.loads(raw_message)
+                    except json.JSONDecodeError:
+                        continue
+                    if message.get("op") == "snapshot":
+                        for v in message.get("vehicles", []):
+                            if v.get("vehicle_type") == "yp":
+                                _update_ship_state(v)
+                    elif message.get("op") == "vehicle_update":
+                        v = message.get("vehicle") or {}
+                        if v.get("vehicle_type") == "yp":
+                            _update_ship_state(v)
+        except Exception as exc:
+            print(f"[WARN] Ship-state listener disconnected from {ui_ws_url}: {exc}", flush=True)
+            await asyncio.sleep(1.0)
+
+
+# --- SEARCH PATTERN GENERATORS (FOR RC OVERRIDE EXECUTION) ---
+
+def _generate_search_grid_waypoints(center_lat: float, center_lon: float, grid_size_m: float, swath_m: float) -> list[tuple[float, float]]:
+    """Generates lawnmower pattern waypoints around (center_lat, center_lon)."""
+    for fn_name in ("generate_search_grid_waypoints", "build_search_grid_waypoints", "plan_search_grid"):
+        fn = getattr(sar_missions, fn_name, None)
+        if callable(fn):
+            try:
+                pts = fn(center_lat, center_lon, grid_size_m, swath_m)
+                if pts:
+                    return [(float(p[0]), float(p[1])) for p in pts]
+            except Exception as e:
+                print(f"[SAR] sar_missions.{fn_name} failed, using built-in generator: {e}")
+
+    half = max(float(grid_size_m) / 2.0, 5.0)
+    step = max(float(swath_m), 2.0)
+    num_legs = max(1, int(math.floor(grid_size_m / step)) + 1)
+
+    waypoints: list[tuple[float, float]] = []
+    for i in range(num_legs):
+        east_offset = -half + i * step
+        if east_offset > half:
+            east_offset = half
+        north_start = -half if (i % 2 == 0) else half
+        north_end = half if (i % 2 == 0) else -half
+
+        lat1, lon1 = _destination_point(center_lat, center_lon, 0.0, north_start)
+        lat1, lon1 = _destination_point(lat1, lon1, 90.0, east_offset)
+
+        lat2, lon2 = _destination_point(center_lat, center_lon, 0.0, north_end)
+        lat2, lon2 = _destination_point(lat2, lon2, 90.0, east_offset)
+
+        waypoints.append((lat1, lon1))
+        waypoints.append((lat2, lon2))
+
+    return waypoints
+
+
+def _generate_mob_waypoints(track_points: list, corridor_half_width_m: float, swath_m: float) -> list[tuple[float, float]]:
+    """Generates expanding/corridor search waypoints along a Man-Overboard drift track."""
+    for fn_name in ("generate_mob_waypoints", "build_mob_waypoints", "plan_mob_search"):
+        fn = getattr(sar_missions, fn_name, None)
+        if callable(fn):
+            try:
+                pts = fn(track_points, corridor_half_width_m, swath_m)
+                if pts:
+                    return [(float(p[0]), float(p[1])) for p in pts]
+            except Exception as e:
+                print(f"[SAR] sar_missions.{fn_name} failed, using built-in generator: {e}")
+
+    raw_pts = []
+    for pt in track_points:
+        if isinstance(pt, dict) and "latitude" in pt and "longitude" in pt:
+            raw_pts.append((float(pt["latitude"]), float(pt["longitude"])))
+        elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            raw_pts.append((float(pt[0]), float(pt[1])))
+
+    if len(raw_pts) < 2:
+        return raw_pts
+
+    waypoints: list[tuple[float, float]] = []
+    step = max(float(swath_m), 2.0)
+    half_w = max(float(corridor_half_width_m), 5.0)
+
+    for seg_idx in range(len(raw_pts) - 1):
+        lat_a, lon_a = raw_pts[seg_idx]
+        lat_b, lon_b = raw_pts[seg_idx + 1]
+        seg_dist, seg_brg_rad = haversine_calc(lat_a, lon_a, lat_b, lon_b)
+        seg_brg_deg = math.degrees(seg_brg_rad)
+        n_sweeps = max(1, int(math.ceil(seg_dist / step)))
+        for s in range(n_sweeps + 1):
+            along = min(s * step, seg_dist)
+            c_lat, c_lon = _destination_point(lat_a, lon_a, seg_brg_deg, along)
+            perp_left = (seg_brg_deg - 90.0) % 360.0
+            perp_right = (seg_brg_deg + 90.0) % 360.0
+            p1 = _destination_point(c_lat, c_lon, perp_left if s % 2 == 0 else perp_right, half_w)
+            p2 = _destination_point(c_lat, c_lon, perp_right if s % 2 == 0 else perp_left, half_w)
+            waypoints.append(p1)
+            waypoints.append(p2)
+
+    return waypoints
 
 
 # --- MAVLINK & GUIDANCE MATH HELPERS ---
@@ -441,6 +713,8 @@ def _stop_active_guidance_sync():
         _guidance_thread.join(timeout=1.0)
     _guidance_stop_event.clear()
     _guidance_thread = None
+    with _guidance_lock:
+        _guidance_state["mode"] = "idle"
 
 
 async def _stop_active_controller():
@@ -449,150 +723,369 @@ async def _stop_active_controller():
         await asyncio.to_thread(_stop_active_guidance_sync)
     else:
         _guidance_stop_event.clear()
+        with _guidance_lock:
+            _guidance_state["mode"] = "idle"
 
 
-def _start_sequential_waypoint_guidance(waypoints: list[tuple[float, float]], cmd_type: str = "waypoint"):
-    """
-    Spawns a background thread that executes the waypoint sequence one-by-one.
-    Replaces mission upload batch commands with dynamic 15Hz RC override tracking.
-    """
-    global _guidance_thread, _active_waypoints, _active_command_type, _last_rc_cmd_time
-
-    _stop_active_guidance_sync()
+def _ensure_guidance_thread_running():
+    """Starts the 15Hz RC override guidance thread if it isn't already running."""
+    global _guidance_thread, _last_rc_cmd_time
     _last_rc_cmd_time = time.time()
-
-    with _guidance_lock:
-        _active_waypoints = list(waypoints)
-        _active_command_type = cmd_type
-
-    if _active_waypoints:
+    if _guidance_thread is None or not _guidance_thread.is_alive():
         _guidance_stop_event.clear()
         _guidance_thread = threading.Thread(
-            target=_run_sequential_waypoint_guidance_loop,
+            target=_run_rc_override_guidance_loop,
             daemon=True
         )
         _guidance_thread.start()
 
 
-def _run_sequential_waypoint_guidance_loop():
+def _start_sequential_waypoint_guidance(waypoints: list[tuple[float, float]], cmd_type: str = "waypoint"):
+    """Executes a static list of waypoints sequentially over 15Hz RC override."""
+    _stop_active_guidance_sync()
+    if not waypoints:
+        return
+    with _guidance_lock:
+        _guidance_state.update({
+            "mode": "waypoints",
+            "cmd_type": cmd_type,
+            "waypoints": list(waypoints),
+            "arrival_radius_m": SAR_ARRIVAL_RADIUS_M,
+        })
+    _ensure_guidance_thread_running()
+
+
+def _update_moving_target_guidance(
+    target_lat: float,
+    target_lon: float,
+    vn_ms: float = 0.0,
+    ve_ms: float = 0.0,
+    cmd_type: str = "rtb_follow",
+    hold_target: bool = True,
+    arrival_radius_m: float = SAR_ARRIVAL_RADIUS_M,
+):
     """
-    15Hz Guidance Loop: Dynamically guides the vessel through each waypoint using
-    Haversine distance checks and 15Hz discrete PID transfers from apache_hold_position.py.
+    Updates a moving target in-place WITHOUT tearing down the guidance thread or
+    resetting PID filter states, allowing smooth continuous tracking at 15Hz.
+    """
+    with _guidance_lock:
+        is_already_tracking = (
+            _guidance_thread is not None
+            and _guidance_thread.is_alive()
+            and _guidance_state.get("mode") == "track"
+            and _guidance_state.get("ship_vehicle_id") is None
+        )
+        # Estimate target velocity from consecutive positions if explicit velocity wasn't supplied
+        now = time.time()
+        prev_lat = _guidance_state.get("target_lat")
+        prev_lon = _guidance_state.get("target_lon")
+        prev_stamp = float(_guidance_state.get("target_stamp") or 0.0)
+        if vn_ms == 0.0 and ve_ms == 0.0 and is_already_tracking and prev_lat is not None and prev_lon is not None:
+            dt = now - prev_stamp
+            if 0.05 <= dt <= 2.5:
+                dn, de = _north_east_delta_m(float(prev_lat), float(prev_lon), float(target_lat), float(target_lon))
+                vn_ms = dn / dt
+                ve_ms = de / dt
+
+        _guidance_state.update({
+            "mode": "track",
+            "cmd_type": cmd_type,
+            "target_lat": float(target_lat),
+            "target_lon": float(target_lon),
+            "target_vn": float(vn_ms),
+            "target_ve": float(ve_ms),
+            "target_stamp": now,
+            "hold_target": hold_target,
+            "arrival_radius_m": float(arrival_radius_m),
+            "ship_vehicle_id": None,
+            "local_waypoints": [],
+        })
+
+    if not is_already_tracking:
+        _stop_active_guidance_sync()
+        with _guidance_lock:
+            _guidance_state["mode"] = "track"
+        _ensure_guidance_thread_running()
+    else:
+        global _last_rc_cmd_time
+        _last_rc_cmd_time = time.time()
+
+
+def _start_ship_relative_guidance(command_data: dict):
+    """Tracks moving waypoints defined relative to a moving mother ship (YP)."""
+    ship_id = command_data.get("ship_vehicle_id")
+    local_wps = command_data.get("local_waypoints", [])
+    if not ship_id or not local_wps:
+        return
+    _stop_active_guidance_sync()
+    with _guidance_lock:
+        _guidance_state.update({
+            "mode": "track",
+            "cmd_type": "ship_relative_trajectory",
+            "ship_vehicle_id": ship_id,
+            "local_waypoints": list(local_wps),
+            "loop_count": max(1, min(100, int(command_data.get("loop_count", 1)))),
+            "hold_last_waypoint": bool(command_data.get("hold_last_waypoint", False)),
+            "arrival_radius_m": float(command_data.get("arrival_radius_m", SAR_ARRIVAL_RADIUS_M)),
+            "hold_target": bool(command_data.get("hold_last_waypoint", False)),
+        })
+    _ensure_guidance_thread_running()
+
+
+def _update_heading_speed_guidance(target_hdg_deg: float, target_spd_ms: float, cmd_type: str = "heading_speed"):
+    """Updates direct heading & speed setpoint in-place without restarting the PID loop."""
+    with _guidance_lock:
+        is_already_running = (
+            _guidance_thread is not None
+            and _guidance_thread.is_alive()
+            and _guidance_state.get("mode") == "heading_speed"
+        )
+        _guidance_state.update({
+            "mode": "heading_speed",
+            "cmd_type": cmd_type,
+            "target_hdg_deg": float(target_hdg_deg) % 360.0,
+            "target_spd_ms": float(target_spd_ms),
+        })
+
+    if not is_already_running:
+        _stop_active_guidance_sync()
+        with _guidance_lock:
+            _guidance_state["mode"] = "heading_speed"
+        _ensure_guidance_thread_running()
+    else:
+        global _last_rc_cmd_time
+        _last_rc_cmd_time = time.time()
+
+
+def _run_rc_override_guidance_loop():
+    """
+    Unified 15Hz RC Override Guidance Loop:
+      - mode == "waypoints": sequential static waypoints (single waypoint, search_grid, mob, mission_plan)
+      - mode == "track": continuous moving-target tracking (rtb, rtb_follow, streaming waypoints, ship_relative_trajectory)
+      - mode == "heading_speed": direct course & speed tracking
     """
     global _last_rc_cmd_time
-    print("[GUIDANCE] Starting Sequential Waypoint guidance loop...")
+    print("[GUIDANCE] Starting 15Hz RC override guidance loop...")
 
-    dt_ctl = 1.0 / 15.0  # 15 Hz loop rate
+    dt_ctl = 1.0 / 15.0
     old_brg_2_wp = 0.0
     old_hdg_ref = 0.0
+    filter_initialized = False
     thr_1 = 0.0
     thr_2 = 0.0
     e_1 = 0.0
 
-    # Ensure vessel is in MANUAL mode for RC override control
     with mav_master_lock:
         if mav_master:
             set_chcnav_mode(mav_master, CUSTOM_MODE_MANUAL)
 
-    with _guidance_lock:
-        waypoints = list(_active_waypoints)
-        cmd_type = _active_command_type
+    wp_idx = 0
+    ship_wp_idx = 0
 
-    for idx, (lat_d, lon_d) in enumerate(waypoints, start=1):
-        print(f"[GUIDANCE] Heading to Waypoint {idx}/{len(waypoints)}: ({lat_d:.7f},{lon_d:.7f})")
+    while not _guidance_stop_event.is_set():
+        # Abort if operator toggles physical controller mode switch away from MANUAL
+        if system_status.get("flight_mode") not in ("MANUAL", "MODE_0"):
+            print(f"[GUIDANCE] External mode change to {system_status.get('flight_mode')} detected! Aborting.")
+            with _guidance_lock:
+                cmd_type = _guidance_state.get("cmd_type", "waypoint")
+            behavior_tracker.finish(behavior_for_command(cmd_type))
+            return
 
-        while not _guidance_stop_event.is_set():
-            # Abort if operator toggles physical controller mode switch away from MANUAL
-            if system_status.get("flight_mode") not in ("MANUAL", "MODE_0"):
-                print(f"[GUIDANCE] External mode change to {system_status.get('flight_mode')} detected! Aborting.")
-                behavior_tracker.finish(behavior_for_command(cmd_type))
-                return
+        with mav_master_lock:
+            master = mav_master
+            connected = system_status.get("cube_connected", False)
 
-            with mav_master_lock:
-                master = mav_master
-                connected = system_status.get("cube_connected", False)
+        if not master or not connected:
+            time.sleep(dt_ctl)
+            continue
 
-            if not master or not connected:
-                time.sleep(dt_ctl)
-                continue
+        with _vehicle_state_lock:
+            lat = _vehicle_state.get("lat")
+            lon = _vehicle_state.get("lon")
+            current_hdg_deg = _vehicle_state.get("heading_deg", 0.0) or 0.0
+            vx = _vehicle_state.get("vn_ms", 0.0)
+            vy = _vehicle_state.get("ve_ms", 0.0)
 
-            # Read latest vehicle position state
-            with _vehicle_state_lock:
-                lat = _vehicle_state.get("lat")
-                lon = _vehicle_state.get("lon")
-                current_hdg_deg = _vehicle_state.get("heading_deg", 0.0) or 0.0
-                vx = _vehicle_state.get("vn_ms", 0.0)
-                vy = _vehicle_state.get("ve_ms", 0.0)
+        if lat is None or lon is None:
+            time.sleep(dt_ctl)
+            continue
 
-            if lat is None or lon is None:
-                time.sleep(dt_ctl)
-                continue
+        with _guidance_lock:
+            state = dict(_guidance_state)
 
-            _last_rc_cmd_time = time.time()  # Refresh watchdog timestamp
+        mode = state.get("mode", "idle")
+        cmd_type = state.get("cmd_type", "waypoint")
+        arrival_radius = float(state.get("arrival_radius_m", SAR_ARRIVAL_RADIUS_M))
 
-            # 1. Measured scalar speed and heading in radians
-            u = math.sqrt(vx**2 + vy**2)
-            hdg = math.radians(current_hdg_deg)
+        if mode == "idle":
+            break
 
-            # 2. Calculate range & bearing to active waypoint
+        _last_rc_cmd_time = time.time()  # Refresh watchdog timestamp
+        u = math.sqrt(vx**2 + vy**2)
+        hdg = math.radians(current_hdg_deg)
+
+        desired_brg_rad = hdg
+        u_ref = 0.0
+
+        # --- MODE A: SEQUENTIAL STATIC WAYPOINTS ---
+        if mode == "waypoints":
+            waypoints = state.get("waypoints", [])
+            if wp_idx >= len(waypoints):
+                print("[GUIDANCE] All waypoints reached.")
+                break
+
+            lat_d, lon_d = waypoints[wp_idx]
             rng_2_wp, brg_2_wp = haversine_calc(lat, lon, lat_d, lon_d)
 
-            # 3. Check Waypoint Arrival Criteria
-            if rng_2_wp <= SAR_ARRIVAL_RADIUS_M:
-                print(f"[GUIDANCE] Reached Waypoint {idx}/{len(waypoints)}! Distance: {rng_2_wp:.2f}m")
-                break  # Advance to next waypoint in list
+            if rng_2_wp <= arrival_radius:
+                print(f"[GUIDANCE] Reached Waypoint {wp_idx + 1}/{len(waypoints)}! Distance: {rng_2_wp:.2f}m")
+                wp_idx += 1
+                filter_initialized = False
+                if wp_idx >= len(waypoints):
+                    break
+                time.sleep(dt_ctl)
+                continue
 
-            u_ref = 1.0 if rng_2_wp > SAR_ARRIVAL_RADIUS_M else 0.0
+            desired_brg_rad = brg_2_wp
+            # Smooth approach deceleration inside 8m
+            u_ref = min(1.5, max(0.6, rng_2_wp / 5.0)) if rng_2_wp < 8.0 else 1.5
 
-            # 4. Heading error with low-pass filter (2s)
-            hdg_ref = 0.875 * old_hdg_ref + 0.0625 * (brg_2_wp + old_brg_2_wp)
-            old_hdg_ref = hdg_ref
-            old_brg_2_wp = brg_2_wp
+        # --- MODE B: MOVING TARGET / RTB / SHIP-RELATIVE TRACKING ---
+        elif mode == "track":
+            ship_id = state.get("ship_vehicle_id")
+            target_vn = float(state.get("target_vn", 0.0))
+            target_ve = float(state.get("target_ve", 0.0))
+            hold_target = bool(state.get("hold_target", True))
 
-            e_h = hdg_ref - hdg
-            if e_h > math.radians(180):
-                e_h -= math.radians(360)
-            if e_h < math.radians(-180):
-                e_h += math.radians(360)
+            if ship_id is not None:
+                # Ship-relative moving trajectory
+                ship_state = _snapshot_ship_state(ship_id)
+                if not _ship_state_is_fresh(ship_state) or ship_state is None:
+                    _send_raw_rc_override(master, 1500, 1500)
+                    time.sleep(dt_ctl)
+                    continue
+                local_wps = state.get("local_waypoints", [])
+                loop_count = int(state.get("loop_count", 1))
+                repeated_wps = local_wps * loop_count
+                if ship_wp_idx >= len(repeated_wps):
+                    break
+                wp = repeated_wps[ship_wp_idx]
+                lat_d, lon_d, _ = _relative_waypoint_to_global(
+                    float(ship_state["lat"]),
+                    float(ship_state["lon"]),
+                    float(ship_state.get("heading_deg") or 0.0),
+                    0.0,
+                    wp,
+                )
+                target_vn = float(ship_state.get("vn_ms") or 0.0)
+                target_ve = float(ship_state.get("ve_ms") or 0.0)
+                rng_2_wp, brg_2_wp = haversine_calc(lat, lon, lat_d, lon_d)
+                if rng_2_wp <= arrival_radius:
+                    if ship_wp_idx < len(repeated_wps) - 1 or not state.get("hold_last_waypoint", False):
+                        print(f"[GUIDANCE] Reached ship-relative waypoint {ship_wp_idx + 1}/{len(repeated_wps)}")
+                        ship_wp_idx += 1
+                        continue
+            elif cmd_type == "rtb" and state.get("target_lat") is None:
+                # RTB command without explicit coordinates: track the mother ship (YP) live
+                ship_state = _snapshot_ship_state()
+                if not _ship_state_is_fresh(ship_state) or ship_state is None:
+                    _send_raw_rc_override(master, 1500, 1500)
+                    time.sleep(dt_ctl)
+                    continue
+                lat_d = float(ship_state["lat"])
+                lon_d = float(ship_state["lon"])
+                target_vn = float(ship_state.get("vn_ms") or 0.0)
+                target_ve = float(ship_state.get("ve_ms") or 0.0)
+                rng_2_wp, brg_2_wp = haversine_calc(lat, lon, lat_d, lon_d)
+            else:
+                # Explicit moving target coordinates (rtb_follow, streaming waypoint, etc.)
+                lat_d = state.get("target_lat")
+                lon_d = state.get("target_lon")
+                if lat_d is None or lon_d is None:
+                    time.sleep(dt_ctl)
+                    continue
+                rng_2_wp, brg_2_wp = haversine_calc(lat, lon, float(lat_d), float(lon_d))
+                if rng_2_wp <= arrival_radius and not hold_target:
+                    print(f"[GUIDANCE] Reached target! Distance: {rng_2_wp:.2f}m")
+                    break
 
-            steer = 0.5 * e_h
+            target_speed = math.hypot(target_vn, target_ve)
 
-            # 5. Speed error & discrete transfer function
-            e = u_ref - u
-            thr = (1.0 / (1.0 + 1.6 * dt_ctl)) * (
-                -(-2.0 - 1.6 * dt_ctl) * thr_1
-                - thr_2
-                + (0.26319 * dt_ctl + 0.26319 * 1.33 * (dt_ctl**2)) * e
-                - 0.26319 * dt_ctl * e_1
-            )
-            e_1 = e
-            thr_2 = thr_1
-            thr_1 = thr
+            # Velocity-compensated pursuit:
+            # Blend line-of-sight velocity toward the moving target with the target's own velocity vector
+            if rng_2_wp <= arrival_radius:
+                if target_speed > 0.15:
+                    # Match moving target's velocity & course on station
+                    desired_brg_rad = math.atan2(target_ve, target_vn) % (2.0 * math.pi)
+                    u_ref = min(2.0, target_speed)
+                else:
+                    # Stationary target reached: hold position gently
+                    _send_raw_rc_override(master, 1500, 1500)
+                    time.sleep(dt_ctl)
+                    continue
+            else:
+                closing_speed = min(1.5, max(0.4, rng_2_wp * 0.35))
+                v_cmd_n = target_vn + closing_speed * math.cos(brg_2_wp)
+                v_cmd_e = target_ve + closing_speed * math.sin(brg_2_wp)
+                desired_brg_rad = math.atan2(v_cmd_e, v_cmd_n) % (2.0 * math.pi)
+                u_ref = min(2.2, math.hypot(v_cmd_n, v_cmd_e))
 
-            # Clamp steering and throttle outputs
-            str_cmd = int(1500 + 500 * steer)
-            str_cmd = max(1100, min(1900, str_cmd))
+        # --- MODE C: DIRECT HEADING & SPEED ---
+        elif mode == "heading_speed":
+            desired_brg_rad = math.radians(float(state.get("target_hdg_deg", 0.0)))
+            u_ref = max(0.0, min(2.5, float(state.get("target_spd_ms", 0.0))))
 
-            thr_cmd = int(1500 + 500 * thr)
-            thr_cmd = max(1100, min(1900, thr_cmd))
+        # --- LOW-PASS HEADING FILTER & STEERING / THROTTLE PID ---
+        if not filter_initialized:
+            old_brg_2_wp = desired_brg_rad
+            old_hdg_ref = desired_brg_rad
+            filter_initialized = True
 
-            try:
-                _send_raw_rc_override(master, steering_pwm=str_cmd, throttle_pwm=thr_cmd)
-            except Exception as err:
-                print(f"[GUIDANCE] RC Override Error: {err}")
+        # Unwrap angle delta before low-pass filtering to prevent 0/360 wrap-around jumps
+        brg_delta = (desired_brg_rad - old_brg_2_wp + math.pi) % (2.0 * math.pi) - math.pi
+        unwrapped_brg = old_brg_2_wp + brg_delta
+        hdg_ref = 0.875 * old_hdg_ref + 0.0625 * (unwrapped_brg + old_brg_2_wp)
+        old_hdg_ref = hdg_ref
+        old_brg_2_wp = unwrapped_brg
 
-            time.sleep(dt_ctl)
+        e_h = (hdg_ref - hdg + math.pi) % (2.0 * math.pi) - math.pi
+        steer = 0.5 * e_h
 
-    # Mission complete or stopped -> neutralize thrusters
+        # Discrete speed transfer function
+        e = u_ref - u
+        thr = (1.0 / (1.0 + 1.6 * dt_ctl)) * (
+            -(-2.0 - 1.6 * dt_ctl) * thr_1
+            - thr_2
+            + (0.26319 * dt_ctl + 0.26319 * 1.33 * (dt_ctl**2)) * e
+            - 0.26319 * dt_ctl * e_1
+        )
+        e_1 = e
+        thr_2 = thr_1
+        thr_1 = thr
+
+        str_cmd = max(1100, min(1900, int(1500 + 500 * steer)))
+        thr_cmd = max(1100, min(1900, int(1500 + 500 * thr)))
+
+        try:
+            _send_raw_rc_override(master, steering_pwm=str_cmd, throttle_pwm=thr_cmd)
+        except Exception as err:
+            print(f"[GUIDANCE] RC Override Error: {err}")
+
+        time.sleep(dt_ctl)
+
+    # Mission complete or stopped -> neutralize thrusters & hold station
     with mav_master_lock:
         if mav_master and system_status.get("cube_connected", False):
             try:
                 _send_raw_rc_override(mav_master, 1500, 1500)
-                set_chcnav_mode(mav_master, CUSTOM_MODE_LOITER)  # Engage station keeping
+                set_chcnav_mode(mav_master, CUSTOM_MODE_LOITER)
             except Exception:
                 pass
+    with _guidance_lock:
+        _guidance_state["mode"] = "idle"
+        cmd_type = _guidance_state.get("cmd_type", "waypoint")
     behavior_tracker.finish(behavior_for_command(cmd_type))
-    print("[GUIDANCE] Sequential Waypoint guidance loop complete.")
+    print("[GUIDANCE] RC override guidance loop complete.")
 
 
 def get_gps_fix_label(fix_type: int) -> str:
@@ -613,7 +1106,7 @@ def create_video_stream_message(vehicle_id: str, video_url: str) -> dict:
 
 async def _rc_override_watchdog_loop():
     """
-    Background Watchdog: Continually checks if incoming RC / Heading-Speed commands have timed out.
+    Background Watchdog: Continually checks if incoming RC / guidance commands have timed out.
     If no new command arrives within _RC_COMMAND_TIMEOUT_S, stops active controllers and sends neutral PWMs.
     """
     global _last_rc_cmd_time, mav_master
@@ -622,7 +1115,6 @@ async def _rc_override_watchdog_loop():
         await asyncio.sleep(0.1)  # 10 Hz check rate
 
         now = time.time()
-        # Trigger safety stop if commands were active but stream halted
         if _last_rc_cmd_time > 0 and (now - _last_rc_cmd_time) > _RC_COMMAND_TIMEOUT_S:
             print("[WATCHDOG] Control stream timed out!")
 
@@ -643,7 +1135,7 @@ async def _rc_override_watchdog_loop():
 # --- MAIN TELEMETRY & COMMAND LOOP ---
 
 async def telemetry_loop(current_config: dict) -> None:
-    global mav_master
+    global mav_master, _last_rc_cmd_time
 
     vehicle_id = current_config["vehicle_id"]
     server_ws_url = current_config["server_ws_url"]
@@ -670,7 +1162,6 @@ async def telemetry_loop(current_config: dict) -> None:
         system_status["cube_status"] = "Connected"
         system_status["last_hb_time"] = time.time()
 
-        # Decode active mode from custom_mode integer
         custom_mode_val = getattr(msg, "custom_mode", 0)
         mode_names = {0: "MANUAL", 4: "HOLD", 10: "AUTO", 11: "RTL", 12: "LOITER", 15: "GUIDED"}
         system_status["flight_mode"] = mode_names.get(custom_mode_val, f"MODE_{custom_mode_val}")
@@ -683,6 +1174,7 @@ async def telemetry_loop(current_config: dict) -> None:
         ws_last_connect_attempt = 0.0
         last_send_time = time.time()
         last_video_send_time = 0.0
+        last_depth_send_time = 0.0
 
         while True:
             now = time.time()
@@ -712,65 +1204,165 @@ async def telemetry_loop(current_config: dict) -> None:
                         if server_msg.get("op") == "command" and server_msg.get("vehicle_id") == vehicle_id:
                             command_data = server_msg.get("command", {})
                             cmd_type = command_data.get("type")
+                            cmd_source = server_msg.get("source")
 
                             if cmd_type in ("rc_override", "heading_speed"):
                                 behavior_tracker.set(BEHAVIOR_MANUAL_CONTROL)
-                            elif cmd_type in ("rtb", "set_mode"):
+                            elif cmd_type == "rtb":
+                                behavior_tracker.set(BEHAVIOR_RETURN_TO_BOAT)
+                            elif cmd_type == "set_mode":
                                 behavior_tracker.set(BEHAVIOR_IDLE)
                             elif cmd_type != "rtcm_data":
-                                behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
+                                behavior_tracker.set(behavior_for_command(cmd_type, cmd_source))
 
-                            # --- BEHAVIOR 1: Direct Raw RC Override JSON Command ---
+                            # --- 1. Direct Raw RC Override ---
                             if cmd_type == "rc_override":
                                 await _stop_active_controller()
-                                _last_rc_cmd_time = time.time()  # Reset watchdog timer
+                                _last_rc_cmd_time = time.time()
                                 steering_pwm = int(command_data.get("steering", 1500))
                                 throttle_pwm = int(command_data.get("throttle", 1500))
                                 _send_raw_rc_override(master, steering_pwm=steering_pwm, throttle_pwm=throttle_pwm)
 
-                            # --- BEHAVIOR 2: Heading & Speed Commands ---
-                            elif cmd_type in ("heading_speed", "rtb_follow"):
+                            # --- 2. Heading & Speed ---
+                            elif cmd_type == "heading_speed":
                                 target_hdg = float(command_data.get("heading", command_data.get("heading_deg", 0.0)))
                                 target_spd = float(command_data.get("speed_mps", command_data.get("speed", 1.5)))
-                                _start_sequential_waypoint_guidance([], cmd_type=cmd_type)
+                                _update_heading_speed_guidance(target_hdg, target_spd, cmd_type="heading_speed")
 
-                            # --- SINGLE WAYPOINT COMMAND ---
-                            elif cmd_type == "waypoint":
+                            # --- 3. Moving Target / RTB Follow ---
+                            elif cmd_type == "rtb_follow":
+                                target = command_data.get("target", {})
+                                if "latitude" in target and "longitude" in target:
+                                    _update_moving_target_guidance(
+                                        target_lat=float(target["latitude"]),
+                                        target_lon=float(target["longitude"]),
+                                        vn_ms=float(command_data.get("velocity_north_ms") or 0.0),
+                                        ve_ms=float(command_data.get("velocity_east_ms") or 0.0),
+                                        cmd_type="rtb_follow",
+                                        hold_target=True,
+                                    )
+
+                            # --- 4. Return to Boat (RTB) ---
+                            elif cmd_type == "rtb":
                                 await _stop_active_controller()
                                 target = command_data.get("target", {})
                                 if "latitude" in target and "longitude" in target:
-                                    wps = [(float(target["latitude"]), float(target["longitude"]))]
-                                    _start_sequential_waypoint_guidance(wps, cmd_type="waypoint")
+                                    _update_moving_target_guidance(
+                                        target_lat=float(target["latitude"]),
+                                        target_lon=float(target["longitude"]),
+                                        vn_ms=float(command_data.get("velocity_north_ms") or 0.0),
+                                        ve_ms=float(command_data.get("velocity_east_ms") or 0.0),
+                                        cmd_type="rtb",
+                                        hold_target=True,
+                                    )
+                                elif _snapshot_ship_state() is not None:
+                                    # Track the mother ship (YP) dynamically via RC override
+                                    with _guidance_lock:
+                                        _guidance_state.update({
+                                            "mode": "track",
+                                            "cmd_type": "rtb",
+                                            "target_lat": None,
+                                            "target_lon": None,
+                                            "ship_vehicle_id": None,
+                                            "hold_target": True,
+                                            "arrival_radius_m": SAR_ARRIVAL_RADIUS_M,
+                                        })
+                                    _ensure_guidance_thread_running()
+                                else:
+                                    # Fallback to onboard RTL only if no YP position is available
+                                    set_chcnav_mode(master, CUSTOM_MODE_RTL)
 
-                            # --- SEARCH GRID COMMAND ---
+                            # --- 5. Single Waypoint (Static OR Streaming Moving Target) ---
+                            elif cmd_type == "waypoint":
+                                target = command_data.get("target", {})
+                                if "latitude" in target and "longitude" in target:
+                                    lat_val = float(target["latitude"])
+                                    lon_val = float(target["longitude"])
+                                    is_moving_stream = (
+                                        cmd_source == "rtb_follow"
+                                        or bool(command_data.get("track_moving", False))
+                                        or "velocity_north_ms" in command_data
+                                        or "velocity_east_ms" in command_data
+                                    )
+                                    if is_moving_stream:
+                                        _update_moving_target_guidance(
+                                            target_lat=lat_val,
+                                            target_lon=lon_val,
+                                            vn_ms=float(command_data.get("velocity_north_ms") or 0.0),
+                                            ve_ms=float(command_data.get("velocity_east_ms") or 0.0),
+                                            cmd_type=cmd_source or "waypoint",
+                                            hold_target=True,
+                                        )
+                                    else:
+                                        await _stop_active_controller()
+                                        _start_sequential_waypoint_guidance([(lat_val, lon_val)], cmd_type="waypoint")
+
+                            # --- 6. Ship-Relative Moving Waypoints ---
+                            elif cmd_type == "ship_relative_trajectory":
+                                _start_ship_relative_guidance(command_data)
+
+                            # --- 7. Search Grid (Generates lawnmower pattern from center lat/lon) ---
                             elif cmd_type == "search_grid":
                                 await _stop_active_controller()
-                                grid_wps = command_data.get("waypoints", [])
-                                if grid_wps:
-                                    wps_tuples = [(float(pt[0]), float(pt[1])) for pt in grid_wps if len(pt) >= 2]
-                                    _start_sequential_waypoint_guidance(wps_tuples, cmd_type="search_grid")
+                                wps_tuples: list[tuple[float, float]] = []
+                                if command_data.get("lat") is not None and command_data.get("lon") is not None:
+                                    wps_tuples = _generate_search_grid_waypoints(
+                                        center_lat=float(command_data["lat"]),
+                                        center_lon=float(command_data["lon"]),
+                                        grid_size_m=float(command_data.get("grid_size_m", 200.0)),
+                                        swath_m=float(command_data.get("swath_m", 20.0)),
+                                    )
+                                elif command_data.get("waypoints"):
+                                    wps_tuples = [(float(pt[0]), float(pt[1])) for pt in command_data["waypoints"] if len(pt) >= 2]
 
-                            # --- MAN OVERBOARD (MOB) COMMAND ---
+                                if wps_tuples:
+                                    print(f"[SAR] Starting RC-override search grid with {len(wps_tuples)} waypoints.")
+                                    _start_sequential_waypoint_guidance(wps_tuples, cmd_type="search_grid")
+                                else:
+                                    print("[SAR] search_grid command missing lat/lon and waypoints!")
+
+                            # --- 8. Man Overboard (MOB) Search ---
                             elif cmd_type == "mob":
                                 await _stop_active_controller()
                                 track_pts = command_data.get("track_points", [])
                                 if track_pts:
-                                    wps_tuples = [(float(pt[0]), float(pt[1])) for pt in track_pts if len(pt) >= 2]
+                                    wps_tuples = _generate_mob_waypoints(
+                                        track_points=track_pts,
+                                        corridor_half_width_m=float(command_data.get("corridor_half_width_m", 50.0)),
+                                        swath_m=float(command_data.get("swath_m", 20.0)),
+                                    )
+                                    print(f"[SAR] Starting RC-override MOB search with {len(wps_tuples)} waypoints.")
                                     _start_sequential_waypoint_guidance(wps_tuples, cmd_type="mob")
 
-                            elif cmd_type == "rtb":
+                            # --- 9. Multi-Waypoint Mission Plan ---
+                            elif cmd_type == "mission_plan" and isinstance(command_data.get("waypoints"), list):
                                 await _stop_active_controller()
-                                set_chcnav_mode(master, CUSTOM_MODE_RTL)
+                                wps_tuples = []
+                                for wp in command_data["waypoints"]:
+                                    if isinstance(wp, dict) and "latitude" in wp and "longitude" in wp:
+                                        wps_tuples.append((float(wp["latitude"]), float(wp["longitude"])))
+                                    elif isinstance(wp, (list, tuple)) and len(wp) >= 2:
+                                        wps_tuples.append((float(wp[0]), float(wp[1])))
+                                if wps_tuples:
+                                    print(f"[MISSION] Starting RC-override mission plan ({len(wps_tuples)} waypoints).")
+                                    _start_sequential_waypoint_guidance(wps_tuples, cmd_type="mission_plan")
 
                             elif cmd_type == "cancel_sar":
                                 await _stop_active_controller()
                                 _sar_stop_event.set()
+                                _send_raw_rc_override(master, 1500, 1500)
                                 set_chcnav_mode(master, CUSTOM_MODE_LOITER)
 
                             elif cmd_type == "set_mode":
                                 await _stop_active_controller()
                                 mode_str = str(command_data.get("mode", "")).upper()
-                                str_map = {"MANUAL": CUSTOM_MODE_MANUAL, "AUTO": CUSTOM_MODE_AUTO, "RTL": CUSTOM_MODE_RTL, "LOITER": CUSTOM_MODE_LOITER, "HOLD": CUSTOM_MODE_HOLD}
+                                str_map = {
+                                    "MANUAL": CUSTOM_MODE_MANUAL,
+                                    "AUTO": CUSTOM_MODE_AUTO,
+                                    "RTL": CUSTOM_MODE_RTL,
+                                    "LOITER": CUSTOM_MODE_LOITER,
+                                    "HOLD": CUSTOM_MODE_HOLD,
+                                }
                                 if mode_str in str_map:
                                     set_chcnav_mode(master, str_map[mode_str])
 
@@ -785,7 +1377,8 @@ async def telemetry_loop(current_config: dict) -> None:
                                     except Exception as e:
                                         print(f"[RTCM] MAVLink send error: {e}")
 
-                    except json.JSONDecodeError: pass
+                    except json.JSONDecodeError:
+                        pass
                 except asyncio.TimeoutError:
                     pass
                 except (websockets.exceptions.ConnectionClosed, ConnectionError) as e:
@@ -819,7 +1412,8 @@ async def telemetry_loop(current_config: dict) -> None:
                     if ws is not None:
                         try:
                             await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
-                        except Exception: pass
+                        except Exception:
+                            pass
                 elif msg_type == "GLOBAL_POSITION_INT":
                     lat, lon = msg.lat / 1e7, msg.lon / 1e7
                     heading_raw = getattr(msg, "hdg", None)
@@ -840,6 +1434,12 @@ async def telemetry_loop(current_config: dict) -> None:
                         lat, lon, heading = telemetry_sample
                         await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=0.0, heading=heading, behavior=behavior_tracker.get(), mode=system_status["flight_mode"])))
                         last_send_time = now
+
+                    if now - last_depth_send_time >= (1.0 / send_hz):
+                        depth_telemetry = build_telemetry(vehicle_id, VEHICLE_TYPE)
+                        depth_telemetry["water_depth_m"] = _fresh_water_depth()
+                        await ws.send(json.dumps(depth_telemetry))
+                        last_depth_send_time = now
 
                     if now - last_video_send_time >= 60.0:
                         await ws.send(json.dumps(create_video_stream_message(vehicle_id, video_url)))
@@ -874,6 +1474,7 @@ async def main():
     config = load_config()
 
     await start_web_server()
+    asyncio.create_task(hydrographic_loop())
     asyncio.create_task(_rc_override_watchdog_loop())  # Start RC safety watchdog
 
     while True:
@@ -881,10 +1482,16 @@ async def main():
         current_config = config.copy()
 
         telemetry_task = asyncio.create_task(telemetry_loop(current_config))
+        ship_task = asyncio.create_task(ship_state_listener_loop(current_config["server_ws_url"]))
         await reconnect_event.wait()
 
         print("Settings updated via web UI! Restarting telemetry connections...")
         telemetry_task.cancel()
+        ship_task.cancel()
+        try:
+            await asyncio.gather(telemetry_task, ship_task)
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":

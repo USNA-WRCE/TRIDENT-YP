@@ -34,6 +34,10 @@ SHIP_STATE_TIMEOUT_S = float(os.getenv("SHIP_STATE_TIMEOUT_S", "2.0"))
 TARGET_JITTER_DEG = float(os.getenv("TARGET_JITTER_DEG", "0.006"))
 
 SPEED_MPS = {"uav": 9.0, "usv": 2.8, "ugv": 2.0, "uuv": 1.3}.get(VEHICLE_TYPE, 5.0)
+OBSERVATION_HZ = float(os.getenv("OBSERVATION_HZ", "1"))
+OBSERVATION_PERIOD_S = float(os.getenv("OBSERVATION_PERIOD_S", "60"))
+# Distinct per-vehicle phase so overlaid radiation readings differ.
+OBSERVATION_PHASE = float(os.getenv("OBSERVATION_PHASE", str(sum(map(ord, VEHICLE_ID)) % 628 / 100.0)))
 
 
 class VehicleSim:
@@ -56,6 +60,24 @@ class VehicleSim:
         self.rtb_follow_speed_mps: float | None = None
         self.ship_states: dict[str, dict[str, float]] = {}
         self.ship_plan: dict[str, Any] | None = None
+        self.last_observation = 0.0
+
+    def radiation_observation(self) -> dict[str, Any] | None:
+        now = time.time()
+        if OBSERVATION_HZ <= 0 or now - self.last_observation < 1.0 / OBSERVATION_HZ:
+            return None
+        self.last_observation = now
+        wave = math.sin(2 * math.pi * now / OBSERVATION_PERIOD_S + OBSERVATION_PHASE)
+        return {
+            "op": "observation",
+            "vehicle_id": VEHICLE_ID,
+            "vehicle_type": VEHICLE_TYPE,
+            "stamp": now,
+            "latitude": self.lat,
+            "longitude": self.lon,
+            "radiation_cps": max(0.0, 50.0 + 35.0 * wave + random.gauss(0.0, 2.0)),
+            "simulated": True,
+        }
 
     def update_ship_state(self, vehicle: dict[str, Any]) -> None:
         position = vehicle.get("position") or {}
@@ -345,6 +367,9 @@ class VehicleSim:
         if self.mission_complete_pending:
             self.mission_complete_pending = False
             messages.append(build_event(VEHICLE_ID, VEHICLE_TYPE, EVENT_MISSION_COMPLETE))
+        observation = self.radiation_observation() if VEHICLE_TYPE == "uav" else None
+        if observation:
+            messages.append(observation)
         return messages
 
 

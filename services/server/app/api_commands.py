@@ -96,6 +96,16 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
             "latitude": lat, "longitude": lon, "altitude": _number(altitude, "target altitude", minimum=-500.0, maximum=20000.0),
         }}
 
+    if cmd_type == "follow_vehicle":
+        target_vehicle_id = raw.get("target_vehicle_id")
+        if not isinstance(target_vehicle_id, str) or not target_vehicle_id.strip():
+            raise CommandValidationError("target_vehicle_id is required")
+        return {
+            "type": cmd_type,
+            "target_vehicle_id": target_vehicle_id.strip(),
+            "standoff_m": _number(raw.get("standoff_m", 20.0), "standoff_m", minimum=1.0, maximum=5000.0),
+        }
+
     if cmd_type == "mission_plan":
         waypoints = []
         for index, item in enumerate(_list(raw.get("waypoints"), "waypoints")):

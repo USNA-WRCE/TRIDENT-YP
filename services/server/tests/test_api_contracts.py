@@ -99,6 +99,21 @@ class APIContractTests(DatabaseTestCase):
         self.assertEqual(update["gps_fix"]["fix_type_label"], "RTK Fixed")
         self.assertEqual(update["gps_fix"]["satellites_visible"], 18)
 
+    def test_water_depth_telemetry_survives_partial_updates_and_clears(self):
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            with self.client.websocket_connect("/ws/vehicle/boat-01") as vehicle:
+                vehicle.send_json({"op": "telemetry", "water_depth_m": 3.25})
+                update = ui.receive_json()
+                self.assertEqual(update["message"]["water_depth_m"], 3.25)
+                self.assertEqual(update["vehicle"]["water_depth_m"], 3.25)
+                vehicle.send_json({"op": "telemetry", "behavior": "idle"})
+                self.assertEqual(ui.receive_json()["vehicle"]["water_depth_m"], 3.25)
+                with self.client.websocket_connect("/ws/ui") as late_ui:
+                    self.assertEqual(late_ui.receive_json()["vehicles"][0]["water_depth_m"], 3.25)
+                vehicle.send_json({"op": "telemetry", "water_depth_m": None})
+                self.assertIsNone(ui.receive_json()["vehicle"]["water_depth_m"])
+
     def test_touchdown_event_is_broadcast_to_ui(self):
         with self.client.websocket_connect("/ws/ui") as ui:
             ui.receive_json()

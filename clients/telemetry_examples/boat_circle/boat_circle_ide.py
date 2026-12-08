@@ -16,7 +16,7 @@ VEHICLE_TYPE = "usv"
 # vehicle type options: "uav" (quadrotor), "uavf" (fixed wing), "usv" (surface vessel), "ugv" (ground vehicle), "uuv" (underwater vehicle), "yp" (yard patrol boat)
 BASE_LATITUDE = 38.9822
 BASE_LONGITUDE = -76.4819
-SERVER_URL = "ws://localhost:8000/ws/vehicle"
+SERVER_URL = "ws://10.24.5.166:8000/ws/vehicle"
 
 CIRCLE_RADIUS_M = 10.0
 SPEED_MPS = 1.0

@@ -6,6 +6,9 @@
     <title>Vehicle Telemetry Analysis - OpenMCT</title>
     
     <script src="/vendor/openmct/openmct.js"></script>
+    <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
+    <script src="/vendor/leaflet/leaflet.js"></script>
+    <script src="/openmct/trident-fleet-geospatial-plugin.js"></script>
 
     <style>
         html, body {
@@ -67,7 +70,7 @@
                             kind: record.kind
                         };
                     }).filter(record => record.vehicleId === vehicleId && Number.isFinite(record.utc)
-                        && (record.kind === undefined || record.kind === 'telemetry'));
+                        && (record.kind === undefined || record.kind === 'telemetry' || record.kind === 'observation'));
                     if (backupRecords.length === 0) throw new Error('The backup has no records for this vehicle.');
                 } catch (error) {
                     const errBox = document.getElementById('error-overlay');
@@ -84,6 +87,7 @@
             openmct.install(openmct.plugins.Espresso());
             openmct.install(openmct.plugins.Plot());
             openmct.install(openmct.plugins.MyItems()); // Enables sidebar tree navigation
+            openmct.install(window.TridentFleetGeospatialPlugin());
 
             // 2. Register UTC Time System
             openmct.install(openmct.plugins.UTCTimeSystem());
@@ -134,75 +138,159 @@
                 description: 'Vehicle telemetry value',
                 cssClass: 'icon-telemetry'
             });
+            openmct.types.addType('trident.fleet', {
+                name: 'Fleet',
+                description: 'All known vehicles',
+                cssClass: 'icon-folder'
+            });
+            openmct.types.addType('trident.vehicle', {
+                name: 'Vehicle',
+                description: 'Vehicle telemetry and observations',
+                cssClass: 'icon-folder'
+            });
 
-            // 4. Define Vehicle Taxonomy & Register Under "My Items" (mine)
-            const STRING_FIELDS = new Set(['behavior', 'mode']);
-            const liveTelemetryFields = [
-                { key: 'latitude', name: 'Latitude', unit: 'deg' },
-                { key: 'longitude', name: 'Longitude', unit: 'deg' },
-                { key: 'altitude', name: 'Altitude', unit: 'm' },
-                { key: 'heading', name: 'Heading', unit: 'deg' },
-                { key: 'battery_percentage', name: 'Battery Percentage', unit: '' },
-                { key: 'battery_voltage', name: 'Battery Voltage', unit: 'V' },
-                { key: 'gps_satellites', name: 'GPS Satellites', unit: '' },
-                { key: 'gps_fix_type', name: 'GPS Fix Type', unit: '' },
-                { key: 'gps_h_acc_m', name: 'GPS Horizontal Accuracy', unit: 'm' },
-                { key: 'behavior', name: 'Behavior', unit: '', string: true }
-            ];
+            // 4. Fleet / Vehicle taxonomy backed by a live-discovered field catalog
+            const NAMESPACE = 'trident.fleet';
+            const FLEET_KEY = 'fleet';
+            const STRING_FIELDS = new Set(['behavior', 'mode', 'artifact_url', 'artifact_type']);
+            const FIELD_NAME_RE = /^[a-zA-Z0-9_]{1,64}$/;
+            const FIELD_CATALOG = {
+                latitude: { name: 'Latitude', unit: 'deg' },
+                longitude: { name: 'Longitude', unit: 'deg' },
+                altitude: { name: 'Altitude', unit: 'm' },
+                heading: { name: 'Heading', unit: 'deg' },
+                water_depth_m: { name: 'Water Depth', unit: 'm' },
+                radiation_cps: { name: 'Radiation', unit: 'cps' },
+                battery_percentage: { name: 'Battery Percentage', unit: '' },
+                battery_voltage: { name: 'Battery Voltage', unit: 'V' },
+                gps_satellites: { name: 'GPS Satellites', unit: '' },
+                gps_fix_type: { name: 'GPS Fix Type', unit: '' },
+                gps_h_acc_m: { name: 'GPS Horizontal Accuracy', unit: 'm' },
+                behavior: { name: 'Behavior', unit: '' },
+                artifact_url: { name: 'Artifact URL', unit: '' },
+                artifact_type: { name: 'Artifact Type', unit: '' }
+            };
+            const UNIT_SUFFIXES = [['_cps', 'cps'], ['_mps', 'm/s'], ['_deg', 'deg'], ['_pct', '%'], ['_m', 'm'], ['_v', 'V'], ['_s', 's']];
+
+            const fieldMeta = key => {
+                const known = FIELD_CATALOG[key];
+                if (known) return { ...known, string: STRING_FIELDS.has(key) };
+                const suffix = UNIT_SUFFIXES.find(([s]) => key.endsWith(s));
+                const base = suffix ? key.slice(0, -suffix[0].length) : key;
+                const name = base.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+                return { name, unit: suffix ? suffix[1] : '', string: STRING_FIELDS.has(key) };
+            };
             const isTelemetryValue = (key, value) => STRING_FIELDS.has(key)
                 ? typeof value === 'string'
                 : typeof value === 'number' && Number.isFinite(value);
-            const backupFieldKeys = backupRecords
-                ? [...new Set(backupRecords.flatMap(record => Object.entries(record.fields)
-                    .filter(([key, value]) => isTelemetryValue(key, value))
-                    .map(([key]) => key)))]
-                : [];
-            const telemetryFields = backupRecords
-                ? backupFieldKeys.map(key => ({ key, name: key.replace(/_/g, ' '), unit: '', string: STRING_FIELDS.has(key) }))
-                : liveTelemetryFields;
 
-            const vehicleFolderKey = `vehicle_folder_${vehicleId}`;
+            const fleet = {
+                vehicles: new Map(), // vehicleId -> Set of field keys
+                listeners: new Set(),
+                notify(kind, id, key) { this.listeners.forEach(l => l(kind, id, key)); },
+                addVehicle(id) {
+                    if (!id || this.vehicles.has(id)) return;
+                    this.vehicles.set(id, new Set());
+                    this.notify('vehicle', id);
+                    Object.keys(FIELD_CATALOG).forEach(key => this.addField(id, key));
+                },
+                addField(id, key) {
+                    this.addVehicle(id);
+                    const fields = this.vehicles.get(id);
+                    if (fields.has(key) || !FIELD_NAME_RE.test(key)) return;
+                    fields.add(key);
+                    this.notify('field', id, key);
+                }
+            };
 
-            // Add the root folder into the sidebar "My Items" directory
-            openmct.objects.addRoot({
-                namespace: 'vehicle.taxonomy',
-                key: vehicleFolderKey
-            }, openmct.priority.HIGH);
+            const vehicleIdentifier = id => ({ namespace: NAMESPACE, key: `vehicle:${id}` });
+            const pointIdentifier = (id, field) => ({ namespace: NAMESPACE, key: `${id}::${field}` });
+            const parsePointKey = key => {
+                const split = key.lastIndexOf('::');
+                return split > 0 ? { vehicleId: key.slice(0, split), field: key.slice(split + 2) } : null;
+            };
 
-            openmct.objects.addProvider('vehicle.taxonomy', {
+            fleet.addVehicle(vehicleId);
+            if (backupRecords) {
+                backupRecords.forEach(record => Object.entries(record.fields)
+                    .filter(([key, value]) => FIELD_NAME_RE.test(key) && isTelemetryValue(key, value))
+                    .forEach(([key]) => fleet.addField(vehicleId, key)));
+            } else {
+                try {
+                    const response = await fetch('/api/openmct/vehicles');
+                    if (response.ok) ((await response.json()).vehicles || []).forEach(id => fleet.addVehicle(id));
+                } catch (e) {
+                    console.warn('Could not list vehicles', e);
+                }
+            }
+
+            openmct.objects.addRoot({ namespace: NAMESPACE, key: FLEET_KEY }, openmct.priority.HIGH);
+
+            openmct.objects.addProvider(NAMESPACE, {
                 get: function (identifier) {
-                    if (identifier.key === vehicleFolderKey) {
+                    if (identifier.key === FLEET_KEY) {
+                        return Promise.resolve({ identifier, name: 'Fleet', type: 'trident.fleet', location: 'ROOT' });
+                    }
+                    if (identifier.key.startsWith('vehicle:')) {
+                        const id = identifier.key.slice('vehicle:'.length);
                         return Promise.resolve({
-                            identifier: identifier,
-                            name: `Vehicle ${vehicleId}`,
-                            type: 'folder',
-                            location: 'mine',
-                            composition: telemetryFields.map(f => ({
-                                namespace: 'vehicle.taxonomy',
-                                key: f.key
-                            }))
+                            identifier,
+                            name: id,
+                            type: 'trident.vehicle',
+                            location: `${NAMESPACE}:${FLEET_KEY}`,
+                            tridentVehicleId: id
                         });
                     }
-
-                    const field = telemetryFields.find(f => f.key === identifier.key);
-                    if (field) {
+                    const parsed = parsePointKey(identifier.key);
+                    if (parsed && FIELD_NAME_RE.test(parsed.field)) {
+                        const meta = fieldMeta(parsed.field);
                         return Promise.resolve({
-                            identifier: identifier,
-                            name: field.name,
+                            identifier,
+                            name: meta.name,
                             type: 'telemetry.telemetryPoint',
+                            location: `${NAMESPACE}:vehicle:${parsed.vehicleId}`,
+                            tridentVehicleId: parsed.vehicleId,
+                            tridentField: parsed.field,
+                            tridentName: meta.name,
+                            tridentUnits: meta.unit,
+                            tridentString: meta.string,
                             telemetry: {
                                 values: [
-                                    field.string
+                                    meta.string
                                         ? { key: 'value', name: 'Value', format: 'string' }
-                                        : { key: 'value', name: 'Value', units: field.unit, format: 'float', hints: { range: 1 } },
-                                    { key: 'utc', name: 'Timestamp', format: 'utc', hints: { domain: 1 } }
+                                        : { key: 'value', name: 'Value', units: meta.unit, format: 'float', hints: { range: 1 } },
+                                    { key: 'utc', name: 'Timestamp', format: 'utc', hints: { domain: 1 } },
+                                    { key: 'latitude', name: 'Latitude', units: 'deg', format: 'float' },
+                                    { key: 'longitude', name: 'Longitude', units: 'deg', format: 'float' },
+                                    { key: 'artifact_url', name: 'Artifact URL', format: 'string' },
+                                    { key: 'artifact_type', name: 'Artifact Type', format: 'string' }
                                 ]
-                            },
-                            location: `vehicle.taxonomy:${vehicleFolderKey}`
+                            }
                         });
                     }
-
                     return Promise.reject(new Error('Object not found'));
+                }
+            });
+
+            const compositionCleanups = new Map();
+            openmct.composition.addProvider({
+                appliesTo: object => object.type === 'trident.fleet' || object.type === 'trident.vehicle',
+                load: object => Promise.resolve(object.type === 'trident.fleet'
+                    ? Array.from(fleet.vehicles.keys()).map(vehicleIdentifier)
+                    : Array.from(fleet.vehicles.get(object.tridentVehicleId) || []).map(field => pointIdentifier(object.tridentVehicleId, field))),
+                on: (object, event, callback) => {
+                    if (event !== 'add') return;
+                    const listener = (kind, id, key) => {
+                        if (object.type === 'trident.fleet' && kind === 'vehicle') callback(vehicleIdentifier(id));
+                        else if (object.type === 'trident.vehicle' && kind === 'field' && id === object.tridentVehicleId) callback(pointIdentifier(id, key));
+                    };
+                    fleet.listeners.add(listener);
+                    compositionCleanups.set(callback, () => fleet.listeners.delete(listener));
+                },
+                off: (object, event, callback) => {
+                    const cleanup = compositionCleanups.get(callback);
+                    if (cleanup) cleanup();
+                    compositionCleanups.delete(callback);
                 }
             });
 
@@ -212,66 +300,114 @@
                     return domainObject.type === 'telemetry.telemetryPoint';
                 },
                 request: function (domainObject, options) {
-                    const field = domainObject.identifier.key;
+                    const field = domainObject.tridentField;
+                    const targetVehicle = domainObject.tridentVehicleId;
                     if (backupRecords) {
                         return Promise.resolve(backupRecords
-                            .filter(record => record.utc >= options.start && record.utc < options.end
+                            .filter(record => record.vehicleId === targetVehicle && record.utc >= options.start && record.utc < options.end
                                 && isTelemetryValue(field, record.fields[field]))
-                            .map(record => ({ utc: record.utc, value: record.fields[field] })));
+                            .map(record => ({
+                                utc: record.utc,
+                                timestamp: record.utc,
+                                value: record.fields[field],
+                                latitude: record.fields.latitude,
+                                longitude: record.fields.longitude
+                            })));
                     }
-                    const url = `/api/openmct/history/${encodeURIComponent(vehicleId)}/yp_messages/${field}?start=${options.start}&end=${options.end}`;
-                    
+                    const url = `/api/openmct/history/${encodeURIComponent(targetVehicle)}/yp_messages/${encodeURIComponent(field)}?start=${options.start}&end=${options.end}`;
+
                     return fetch(url)
                         .then(res => res.ok ? res.json() : [])
-                        .then(data => data.map(pt => ({ utc: pt.timestamp, value: pt.value })))
+                        .then(data => data.map(pt => ({ utc: pt.timestamp, timestamp: pt.timestamp, value: pt.value })))
                         .catch(() => []);
                 }
             });
 
-            // 6. Realtime Telemetry Provider (WebSocket)
+            // 6. Realtime Telemetry Provider: one shared /ws/ui feed (Tier 1 telemetry + Tier 2/3 observations)
+            const liveListeners = new Set();
+            const flattenTelemetry = message => {
+                const flat = {};
+                const position = message.position || {};
+                ['latitude', 'longitude', 'altitude'].forEach(key => { flat[key] = position[key]; });
+                flat.heading = message.heading;
+                flat.behavior = message.behavior;
+                flat.mode = message.mode;
+                const battery = message.battery || {};
+                ['percentage', 'voltage', 'current'].forEach(key => { flat[`battery_${key}`] = battery[key]; });
+                const gps = message.gps || {};
+                flat.gps_fix_type = gps.fix_type;
+                flat.gps_satellites = gps.satellites;
+                flat.gps_h_acc_m = gps.h_acc_m;
+                flat.gps_v_acc_m = gps.v_acc_m;
+                Object.entries(message).forEach(([key, value]) => {
+                    if (key !== 'stamp' && !(key in flat) && typeof value === 'number') flat[key] = value;
+                });
+                return flat;
+            };
+            const handleLiveMessage = data => {
+                let id;
+                let flat;
+                let timestamp = Date.now();
+                if (data.op === 'snapshot') {
+                    (data.vehicles || []).forEach(v => fleet.addVehicle(v.vehicle_id));
+                    return;
+                } else if (data.op === 'vehicle_update' && data.vehicle && data.message) {
+                    id = data.vehicle.vehicle_id;
+                    flat = flattenTelemetry(data.message);
+                } else if (data.op === 'vehicle_observation' && data.observation) {
+                    const { vehicle_id, vehicle_type, stamp, ...rest } = data.observation;
+                    id = vehicle_id;
+                    flat = rest;
+                    if (Number.isFinite(stamp)) timestamp = stamp * 1000;
+                } else {
+                    return;
+                }
+                if (!id) return;
+                fleet.addVehicle(id);
+                Object.entries(flat).forEach(([key, value]) => {
+                    if (isTelemetryValue(key, value)) fleet.addField(id, key);
+                });
+                liveListeners.forEach(listener => listener(id, flat, timestamp));
+            };
+            const connectLive = () => {
+                const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/ui`);
+                ws.onmessage = event => {
+                    try {
+                        handleLiveMessage(JSON.parse(event.data));
+                    } catch (e) {
+                        console.error('WS Parse Error', e);
+                    }
+                };
+                ws.onclose = () => setTimeout(connectLive, 2000);
+            };
+            if (!backupRecords) connectLive();
+
             openmct.telemetry.addProvider({
                 supportsSubscribe: function (domainObject) {
                     return !backupRecords && domainObject.type === 'telemetry.telemetryPoint';
                 },
                 subscribe: function (domainObject, callback) {
-                    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                    const ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/ship_state`);
-                    
-                    ws.onmessage = function (event) {
-                        try {
-                            const data = JSON.parse(event.data);
-                            if (data.op === 'vehicle_update' && data.vehicle && data.vehicle.vehicle_id === vehicleId) {
-                                const fieldKey = domainObject.identifier.key;
-                                const v = data.vehicle;
-                                const gps = v.gps_fix || {};
-                                const liveValues = {
-                                    latitude: v.position && v.position.latitude,
-                                    longitude: v.position && v.position.longitude,
-                                    altitude: v.position && v.position.altitude,
-                                    heading: v.heading,
-                                    behavior: v.behavior,
-                                    battery_percentage: v.battery && v.battery.percentage,
-                                    battery_voltage: v.battery && v.battery.voltage,
-                                    gps_satellites: gps.satellites_visible,
-                                    gps_fix_type: gps.fix_type,
-                                    gps_h_acc_m: gps.horizontal_accuracy_m
-                                };
-                                const val = liveValues[fieldKey];
-
-                                if (val !== null && val !== undefined && isTelemetryValue(fieldKey, val)) {
-                                    callback({
-                                        utc: Date.now(),
-                                        value: val
-                                    });
-                                }
-                            }
-                        } catch (e) {
-                            console.error("WS Parse Error", e);
-                        }
+                    const field = domainObject.tridentField;
+                    const targetVehicle = domainObject.tridentVehicleId;
+                    const listener = (id, flat, timestamp) => {
+                        const value = flat[field];
+                        if (id !== targetVehicle || !isTelemetryValue(field, value)) return;
+                        callback({
+                            utc: timestamp,
+                            timestamp,
+                            vehicle_id: id,
+                            value,
+                            [field]: value,
+                            latitude: flat.latitude,
+                            longitude: flat.longitude,
+                            artifact_url: flat.artifact_url,
+                            artifact_type: flat.artifact_type
+                        });
                     };
-
+                    liveListeners.add(listener);
                     return function unsubscribe() {
-                        ws.close();
+                        liveListeners.delete(listener);
                     };
                 }
             });

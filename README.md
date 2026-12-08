@@ -678,6 +678,10 @@ Native vehicle clients connect to:
 ws://<server-host>:8000/ws/vehicle/<vehicle_id>
 ```
 
+For a minimal example that publishes simulated boat telemetry and traces a 10-meter-radius circle on the
+map, see [`clients/telemetry_examples/boat_circle`](clients/telemetry_examples/boat_circle/README.md).
+It only publishes telemetry; it does not command a vehicle.
+
 Messages use a compact unified JSON schema. Position, orientation, status, and the vehicle's current behavior travel in one `telemetry` message; optional blocks are omitted when unknown, and partial messages (for example GPS-only) merge into the vehicle's state:
 
 ```json

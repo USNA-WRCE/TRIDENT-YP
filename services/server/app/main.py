@@ -7,6 +7,7 @@ import socket
 import gzip
 import json
 import math
+import mimetypes
 import os
 import queue as _stdlib_queue
 import re
@@ -16,6 +17,7 @@ import uuid
 import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
@@ -30,7 +32,7 @@ except ImportError:  # pragma: no cover
 
 from fastapi import Body, Cookie, FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
 
@@ -88,6 +90,8 @@ MAX_VEHICLE_CLOCK_SKEW_S = float(os.getenv("MAX_VEHICLE_CLOCK_SKEW_S", "30"))
 HISTORY_MAX_POINTS = int(os.getenv("HISTORY_MAX_POINTS", "5000"))
 MESSAGE_RETENTION_SECONDS = float(os.getenv("MESSAGE_RETENTION_SECONDS", str(10 * 60)))
 MESSAGE_CLEANUP_INTERVAL_SECONDS = float(os.getenv("MESSAGE_CLEANUP_INTERVAL_SECONDS", str(10 * 60)))
+ARTIFACTS_DIR = Path(os.getenv("ARTIFACTS_DIR", "/data/artifacts"))
+ARTIFACT_MAX_BYTES = int(os.getenv("ARTIFACT_MAX_BYTES", str(50 * 1024 * 1024)))
 LOG_EXPORT_ON_SHUTDOWN = os.getenv("LOG_EXPORT_ON_SHUTDOWN", "true").lower() not in ("0", "false", "no")
 LOG_EXPORT_DIR = os.getenv("LOG_EXPORT_DIR", "/data/logs")
 LOG_EXPORT_SHUTDOWN_TIMEOUT_SECONDS = float(os.getenv("LOG_EXPORT_SHUTDOWN_TIMEOUT_SECONDS", "15"))
@@ -198,6 +202,7 @@ _simulated_vehicle_ids: set[str] = set()  # ids of vehicles that self-identify a
 _rtb_follow_tasks: dict[str, asyncio.Task[None]] = {} # vehicle_id -> placeholder for running return to boat (RTB) and follow boat task
 _rtb_follow_state: dict[str, bool] = {} # vehicle_id -> True once RTB-follow is issuing velocity-based station-keeping (not still maneuvering into position)
 _land_on_boat_tasks: dict[str, asyncio.Task[None]] = {} # vehicle_id -> placeholder for running land on boat task
+_follow_vehicle_tasks: dict[str, asyncio.Task[None]] = {} # vehicle_id -> running follow-another-vehicle task
 _sitl_follow_guided_requests: dict[str, float] = {} # vehicle_id -> timestamp of last follow-guided request (to avoid spamming the vehicle with repeated requests)
 _sitl_guided_forced: dict[str, bool] = {} # vehicle_id -> True once GUIDED has been forced for the current streaming streak
 _sitl_landed_state: dict[str, int] = {} # vehicle_id -> last EXTENDED_SYS_STATE.landed_state seen (real ground-contact detection)
@@ -545,7 +550,7 @@ async def shutdown() -> None:
     tasks = [
         task for task in (
             rtcm_task, rtcm_watchdog_task, cleanup_task, deconfliction_task,
-            *sitl_bridges.values(), *_rtb_follow_tasks.values(),
+            *sitl_bridges.values(), *_rtb_follow_tasks.values(), *_follow_vehicle_tasks.values(),
         ) if task is not None
     ]
     for task in tasks:
@@ -2101,6 +2106,7 @@ async def api_vehicle_command(
         vehicle = vehicles.get(vehicle_id)
         position = dict(vehicle.get("position") or {}) if vehicle else {}
         ship_known = command.get("ship_vehicle_id") in vehicles
+        target_vehicle_known = command.get("target_vehicle_id") in vehicles
     if vehicle is None:
         return JSONResponse({"error": "vehicle not found"}, status_code=404)
     if vehicle_id not in vehicle_queues:
@@ -2111,6 +2117,11 @@ async def api_vehicle_command(
         return JSONResponse({"error": str(error)}, status_code=400)
     if clean["type"] == "ship_relative_trajectory" and not ship_known:
         return JSONResponse({"error": f"ship vehicle not found: {clean['ship_vehicle_id']}"}, status_code=404)
+    if clean["type"] == "follow_vehicle":
+        if clean["target_vehicle_id"] == vehicle_id:
+            return JSONResponse({"error": "vehicle cannot follow itself"}, status_code=400)
+        if not target_vehicle_known:
+            return JSONResponse({"error": f"target vehicle not found: {clean['target_vehicle_id']}"}, status_code=404)
 
     ack = await route_command(vehicle_id, clean, source="api", issued_by=user.username)
     if ack is None:
@@ -2507,7 +2518,7 @@ async def get_openmct_history(
       |> range(start: time(v: "{start_iso}"), stop: time(v: "{end_iso}"))
       |> filter(fn: (r) => r._measurement == {measurement_value})
       |> filter(fn: (r) => r.vehicle_id == {vehicle_value})
-      |> filter(fn: (r) => r.kind == "telemetry")
+      |> filter(fn: (r) => r.kind == "telemetry" or r.kind == "observation")
       |> filter(fn: (r) => r._field == {field_value})
       |> group()
       |> sort(columns: ["_time"])
@@ -2526,6 +2537,201 @@ async def get_openmct_history(
         return JSONResponse(results)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
+
+@app.get("/api/openmct/fleet-geospatial")
+async def get_fleet_geospatial(
+    field: str = Query(..., description="Numeric field to overlay"),
+    start: float = Query(..., description="Start time in epoch milliseconds"),
+    end: float = Query(..., description="End time in epoch milliseconds"),
+    vehicle_ids: Optional[str] = Query(None, description="Comma-separated vehicle IDs"),
+):
+    """Geo-tagged values of one field across vehicles from both telemetry and observation messages."""
+    if not query_api:
+        return JSONResponse({"error": "InfluxDB unavailable"}, status_code=503)
+    if not _OBSERVATION_KEY_RE.match(field):
+        return JSONResponse({"error": "invalid field"}, status_code=400)
+    if not (math.isfinite(start) and math.isfinite(end)) or start >= end:
+        return JSONResponse({"error": "start must be before end"}, status_code=400)
+    ids = [part.strip() for part in vehicle_ids.split(",") if part.strip()] if vehicle_ids else []
+    if len(ids) > 100 or any(not _ARTIFACT_VEHICLE_RE.match(vid) for vid in ids):
+        return JSONResponse({"error": "invalid vehicle_ids"}, status_code=400)
+
+    start_iso = datetime.fromtimestamp(start / 1000.0, tz=timezone.utc).isoformat()
+    end_iso = datetime.fromtimestamp(end / 1000.0, tz=timezone.utc).isoformat()
+    wanted_fields = sorted({"latitude", "longitude", field, "artifact_url", "artifact_type"})
+    field_filter = " or ".join(f"r._field == {json.dumps(name)}" for name in wanted_fields)
+    vehicle_filter = (
+        f"|> filter(fn: (r) => contains(value: r.vehicle_id, set: {json.dumps(ids)}))" if ids else ""
+    )
+    flux_query = f'''
+    from(bucket: {json.dumps(INFLUX_BUCKET)})
+      |> range(start: time(v: "{start_iso}"), stop: time(v: "{end_iso}"))
+      |> filter(fn: (r) => r._measurement == "yp_messages")
+      |> filter(fn: (r) => r.kind == "telemetry" or r.kind == "observation")
+      {vehicle_filter}
+      |> filter(fn: (r) => {field_filter})
+      |> pivot(rowKey: ["_time", "vehicle_id"], columnKey: ["_field"], valueColumn: "_value")
+      |> filter(fn: (r) => exists r.latitude and exists r.longitude and exists r[{json.dumps(field)}])
+      |> group()
+      |> sort(columns: ["_time"])
+      |> limit(n: {HISTORY_MAX_POINTS * 4})
+    '''
+    try:
+        tables = await asyncio.to_thread(query_api.query, query=flux_query, org=INFLUX_ORG)
+        results = []
+        for table in tables:
+            for record in table.records:
+                values = record.values
+                value = values.get(field)
+                if not _is_finite_number(value):
+                    continue
+                point = {
+                    "timestamp": int(record.get_time().timestamp() * 1000),
+                    "vehicle_id": values.get("vehicle_id"),
+                    "latitude": values.get("latitude"),
+                    "longitude": values.get("longitude"),
+                    "value": value,
+                }
+                for key in ("artifact_url", "artifact_type"):
+                    if isinstance(values.get(key), str) and key != field:
+                        point[key] = values[key]
+                results.append(point)
+        return JSONResponse(results)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+_ARTIFACT_VEHICLE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+_ARTIFACT_RESERVED_META = {"latitude", "longitude", "stamp", "artifact_type", "artifact_label", "filename", "file"}
+
+
+def _safe_artifact_filename(name: str) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(name or "").replace("\\", "/").split("/")[-1])
+    return base.lstrip(".")[:100] or "artifact.bin"
+
+
+@app.get("/api/artifacts/{vehicle_id}/{filename}")
+async def get_artifact(vehicle_id: str, filename: str):
+    """Serve a stored Tier 3 artifact (image, scan, sonar chunk)."""
+    if not _ARTIFACT_VEHICLE_RE.match(vehicle_id) or filename != _safe_artifact_filename(filename):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    root = ARTIFACTS_DIR.resolve()
+    path = (root / vehicle_id / filename).resolve()
+    if root not in path.parents or not path.is_file():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    guessed = mimetypes.guess_type(path.name)[0] or ""
+    # Only raster images render inline; anything else downloads, so uploads cannot run script on our origin.
+    inline = guessed.startswith("image/") and "svg" not in guessed
+    return FileResponse(
+        path,
+        media_type=guessed if inline else "application/octet-stream",
+        headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"},
+    )
+
+
+@app.post("/api/artifacts/{vehicle_id}")
+async def upload_artifact(vehicle_id: str, request: Request) -> JSONResponse:
+    """Store a Tier 3 binary artifact; with latitude/longitude it is also recorded as a geo-tagged observation.
+
+    Accepts multipart/form-data (file part plus metadata fields) or a raw body with metadata in query
+    parameters or ``X-<Name>`` headers. Same trust boundary as /ws/vehicle (trusted vehicle network).
+    """
+    if not _ARTIFACT_VEHICLE_RE.match(vehicle_id):
+        return JSONResponse({"error": "invalid vehicle_id"}, status_code=400)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > ARTIFACT_MAX_BYTES + 1024 * 1024:
+        return JSONResponse({"error": "file too large"}, status_code=413)
+
+    meta: dict[str, str] = {}
+    upload = None
+    form = None
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        for key, value in form.multi_items():
+            if isinstance(value, str):
+                meta[key] = value
+            elif upload is None:
+                upload = value
+        if upload is None:
+            return JSONResponse({"error": "missing file part"}, status_code=400)
+        original_name = meta.get("filename") or upload.filename or ""
+    else:
+        for key, value in request.headers.items():
+            if key.lower().startswith("x-"):
+                meta[key[2:].lower().replace("-", "_")] = value
+        meta.update(request.query_params)
+        original_name = meta.get("filename", "")
+
+    saved_name = f"{uuid.uuid4().hex}_{_safe_artifact_filename(original_name)}"
+    target_dir = ARTIFACTS_DIR / vehicle_id
+    target = target_dir / saved_name
+    size = 0
+    too_large = False
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with open(target, "wb") as handle:
+            if upload is not None:
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > ARTIFACT_MAX_BYTES:
+                        too_large = True
+                        break
+                    await asyncio.to_thread(handle.write, chunk)
+            else:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > ARTIFACT_MAX_BYTES:
+                        too_large = True
+                        break
+                    await asyncio.to_thread(handle.write, chunk)
+    except OSError as exc:
+        target.unlink(missing_ok=True)
+        return JSONResponse({"error": f"could not store artifact: {exc}"}, status_code=500)
+    finally:
+        if form is not None:
+            await form.close()
+    if too_large or size == 0:
+        target.unlink(missing_ok=True)
+        if too_large:
+            return JSONResponse({"error": "file too large"}, status_code=413)
+        return JSONResponse({"error": "empty file"}, status_code=400)
+
+    artifact_url = f"/api/artifacts/{vehicle_id}/{saved_name}"
+    artifact_type = (meta.get("artifact_type") or mimetypes.guess_type(saved_name)[0] or "binary")[:64]
+
+    def _number(raw: Optional[str]) -> Optional[float]:
+        try:
+            number = float(raw) if raw is not None else None
+        except ValueError:
+            return None
+        return number if number is not None and math.isfinite(number) else None
+
+    lat, lon = _number(meta.get("latitude")), _number(meta.get("longitude"))
+    if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
+        received_at = time.time()
+        stamp = _number(meta.get("stamp")) or received_at
+        if abs(stamp - received_at) > MAX_VEHICLE_CLOCK_SKEW_S:
+            stamp = received_at
+        observation: dict[str, Any] = {
+            "latitude": lat,
+            "longitude": lon,
+            "artifact_url": artifact_url,
+            "artifact_type": artifact_type,
+            "artifact_size_bytes": float(size),
+        }
+        label = meta.get("artifact_label")
+        if label:
+            observation["artifact_label"] = label[:128]
+        for key, raw in meta.items():
+            number = _number(raw)
+            if number is not None and key not in _ARTIFACT_RESERVED_META and _OBSERVATION_KEY_RE.match(key):
+                observation[key] = number
+        known = vehicles.get(vehicle_id)
+        vehicle_type = str(known.get("vehicle_type")) if known else normalize_vehicle_type(infer_vehicle_type(vehicle_id))
+        await _record_observation(vehicle_id, vehicle_type, stamp, observation)
+    return JSONResponse({"ok": True, "artifact_url": artifact_url, "artifact_type": artifact_type})
+
 
 @app.websocket("/ws/rosbridge")
 async def rosbridge_ws(websocket: WebSocket) -> None:
@@ -2684,6 +2890,10 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
     if op == "event":
         await _handle_vehicle_event(vehicle_id, vehicle_type, str(payload.get("event") or ""), now)
         return
+    if op == "observation":
+        # Tier 2: sparse geo-tagged sensor data; deliberately bypasses C2 vehicle state and telemetry throttling.
+        await _record_observation(vehicle_id, vehicle_type, now, _observation_from_payload(payload))
+        return
 
     nav = _parse_position(payload.get("position"))
     heading = _parse_heading(payload.get("heading"))
@@ -2723,6 +2933,10 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
             vehicle["armed"] = payload["armed"]
         if isinstance(payload.get("autopilot"), str) and payload["autopilot"]:
             vehicle["autopilot"] = payload["autopilot"].lower()
+        if "water_depth_m" in payload:
+            depth = payload["water_depth_m"]
+            if depth is None or (type(depth) in (int, float) and math.isfinite(depth)):
+                vehicle["water_depth_m"] = depth
 
         if nav:
             vehicle["position"] = nav
@@ -2877,6 +3091,7 @@ def _telemetry_influx_fields(payload: dict[str, Any]) -> dict[str, Any]:
     fields["behavior"] = payload.get("behavior")
     fields["mode"] = payload.get("mode")
     fields["armed"] = payload.get("armed")
+    fields["water_depth_m"] = payload.get("water_depth_m")
     battery = payload.get("battery") or {}
     for key in ("percentage", "voltage", "current"):
         fields[f"battery_{key}"] = battery.get(key)
@@ -2885,7 +3100,69 @@ def _telemetry_influx_fields(payload: dict[str, Any]) -> dict[str, Any]:
     fields["gps_satellites"] = gps.get("satellites")
     fields["gps_h_acc_m"] = gps.get("h_acc_m")
     fields["gps_v_acc_m"] = gps.get("v_acc_m")
+    for key, value in payload.items():
+        if key not in fields and key != "stamp" and _OBSERVATION_KEY_RE.match(str(key)) and _is_finite_number(value):
+            fields[key] = float(value)
     return fields
+
+
+_OBSERVATION_KEY_RE = re.compile(r"^[a-zA-Z0-9_]{1,64}$")
+_OBSERVATION_RESERVED_KEYS = {"op", "stamp", "vehicle_id", "vehicle_type", "latitude", "longitude", "position", "simulated"}
+_OBSERVATION_TEXT_LIMITS = {"artifact_url": 512, "artifact_type": 64, "artifact_label": 128}
+_OBSERVATION_UNPREFIXED_BLOCKS = {"payload", "sensors", "fields"}
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _flatten_numeric(value: Any, prefix: str, out: dict[str, float], depth: int = 0) -> None:
+    """Flatten nested dicts into finite numeric fields named ``parent_child``."""
+    if isinstance(value, dict) and depth < 4:
+        for key, child in value.items():
+            name = re.sub(r"[^a-zA-Z0-9_]", "_", str(key))
+            if not prefix and (name in _OBSERVATION_RESERVED_KEYS or name in _OBSERVATION_TEXT_LIMITS):
+                continue
+            if depth == 0 and name in _OBSERVATION_UNPREFIXED_BLOCKS and isinstance(child, dict):
+                _flatten_numeric(child, "", out, depth + 1)
+            else:
+                _flatten_numeric(child, f"{prefix}_{name}" if prefix else name, out, depth + 1)
+    elif _is_finite_number(value) and _OBSERVATION_KEY_RE.match(prefix):
+        out[prefix] = float(value)
+
+
+def _observation_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract coordinates, numeric sensor fields and artifact metadata from an observation message."""
+    position = payload.get("position") if isinstance(payload.get("position"), dict) else {}
+    lat = position.get("latitude", payload.get("latitude"))
+    lon = position.get("longitude", payload.get("longitude"))
+    observation: dict[str, Any] = {}
+    if _is_finite_number(lat) and _is_finite_number(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+        observation["latitude"] = float(lat)
+        observation["longitude"] = float(lon)
+        if _is_finite_number(position.get("altitude")):
+            observation["altitude"] = float(position["altitude"])
+    numeric: dict[str, float] = {}
+    _flatten_numeric(payload, "", numeric)
+    observation.update(numeric)
+    for key, limit in _OBSERVATION_TEXT_LIMITS.items():
+        text = payload.get(key)
+        if isinstance(text, str) and text and len(text) <= limit:
+            if key == "artifact_url" and not text.startswith(("/", "http://", "https://")):
+                continue
+            observation[key] = text
+    return observation
+
+
+async def _record_observation(vehicle_id: str, vehicle_type: str, stamp: float, observation: dict[str, Any]) -> None:
+    """Persist a Tier 2/3 observation to InfluxDB and push it to UI clients."""
+    if not observation:
+        return
+    write_influx("observation", vehicle_id, vehicle_type, stamp, observation, throttle_key="observation")
+    await broadcast_ui({
+        "op": "vehicle_observation",
+        "observation": {"vehicle_id": vehicle_id, "vehicle_type": vehicle_type, "stamp": stamp, **observation},
+    })
 
 
 def _compute_sar_waypoints(command: dict[str, Any]) -> list[list[float]]:
@@ -2975,11 +3252,13 @@ async def route_command(
         return await _emit_command_ack(vehicle_id, command, source, issued_by)
 
     # Any operator command except RTB or Land should terminate active RTB-follow / Landing
-    if source not in ("rtb_follow", "land_on_boat") and cmd_type not in ("rtb", "land_on_boat"):
+    if source not in ("rtb_follow", "land_on_boat", "follow_vehicle") and cmd_type not in ("rtb", "land_on_boat", "follow_vehicle"):
         await _stop_rtb_follow(vehicle_id)
         await _stop_land_on_boat(vehicle_id)
+        await _stop_follow_vehicle(vehicle_id)
 
     if cmd_type == "rtb":
+        await _stop_follow_vehicle(vehicle_id)
         if vehicle_id in vehicles:
             await _update_deconfliction_state(vehicle_id, vehicles[vehicle_id], command)
         await _start_rtb_follow(vehicle_id, source)
@@ -2987,7 +3266,16 @@ async def route_command(
 
     # HANDLER FOR LAND COMMANDS
     if cmd_type == "land_on_boat":
+        await _stop_follow_vehicle(vehicle_id)
         await _start_land_on_boat(vehicle_id, source)
+        return await _emit_command_ack(vehicle_id, command, source, issued_by)
+
+    if cmd_type == "follow_vehicle":
+        await _stop_rtb_follow(vehicle_id)
+        await _stop_land_on_boat(vehicle_id)
+        target_vehicle_id = str(command.get("target_vehicle_id") or "")
+        standoff_m = float(command.get("standoff_m") or 20.0)
+        await _start_follow_vehicle(vehicle_id, target_vehicle_id, standoff_m, source)
         return await _emit_command_ack(vehicle_id, command, source, issued_by)
 
     # Broadcast SAR flight-path pattern to the UI before dispatching
@@ -3262,6 +3550,121 @@ async def _stop_rtb_follow(vehicle_id: str) -> None:
         pass
     except Exception as exc:
         print(f"[RTB] Stop task error for {vehicle_id}: {exc}")
+
+
+async def _stop_follow_vehicle(vehicle_id: str) -> None:
+    """Cancel and await a vehicle's running follow-vehicle task, if any."""
+    task = _follow_vehicle_tasks.pop(vehicle_id, None)
+    if not task:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        print(f"[FOLLOW] Stop task error for {vehicle_id}: {exc}")
+
+
+async def _start_follow_vehicle(
+    vehicle_id: str,
+    target_vehicle_id: str,
+    standoff_m: float,
+    source: str,
+) -> None:
+    """Replace any existing follow task for a vehicle and start tracking target_vehicle_id."""
+    await _stop_follow_vehicle(vehicle_id)
+    task = asyncio.create_task(
+        _follow_vehicle_loop(vehicle_id, target_vehicle_id, standoff_m),
+        name=f"follow-vehicle-{vehicle_id}",
+    )
+    _follow_vehicle_tasks[vehicle_id] = task
+    print(f"[FOLLOW] {vehicle_id} following {target_vehicle_id} at {standoff_m:.1f}m (source={source})")
+
+
+async def _follow_vehicle_loop(
+    vehicle_id: str,
+    target_vehicle_id: str,
+    standoff_m: float,
+) -> None:
+    """Continuously steer `vehicle_id` to trail `target_vehicle_id` at `standoff_m` meters."""
+    try:
+        while True:
+            rtb_update_hz = float(settings.get("rtb_update_hz") or RTB_UPDATE_HZ)
+            period_s = 1.0 / max(rtb_update_hz, 0.2)
+            target_snapshot: Optional[dict[str, float]] = None
+
+            async with state_lock:
+                follower = vehicles.get(vehicle_id)
+                leader = vehicles.get(target_vehicle_id)
+
+                if not follower or not follower.get("connected") or not leader or not leader.get("connected"):
+                    print(f"[FOLLOW] {vehicle_id} or {target_vehicle_id} unavailable; stopping follow")
+                    return
+
+                follower_pos = follower.get("position") or {}
+                leader_pos = leader.get("position") or {}
+                if leader_pos.get("latitude") is not None and leader_pos.get("longitude") is not None:
+                    leader_lat = float(leader_pos["latitude"])
+                    leader_lon = float(leader_pos["longitude"])
+                    leader_heading = leader.get("heading")
+                    if leader_heading is not None:
+                        trail_bearing = (float(leader_heading) + 180.0) % 360.0
+                    elif follower_pos.get("latitude") is not None and follower_pos.get("longitude") is not None:
+                        trail_bearing = _bearing_deg(
+                            leader_lat, leader_lon,
+                            float(follower_pos["latitude"]), float(follower_pos["longitude"]),
+                        )
+                    else:
+                        trail_bearing = 180.0
+
+                    standoff_lat, standoff_lon = _destination_point(
+                        leader_lat, leader_lon, trail_bearing, max(1.0, standoff_m),
+                    )
+                    follower_type = str(follower.get("vehicle_type") or "").lower()
+                    if follower_type in ("usv", "ugv"):
+                        target_alt = 0.0
+                    else:
+                        target_alt = float(follower_pos.get("altitude") or leader_pos.get("altitude") or RTB_ALTITUDE_M)
+
+                    target_snapshot = {
+                        "lat": standoff_lat,
+                        "lon": standoff_lon,
+                        "alt": target_alt,
+                        "heading": (trail_bearing + 180.0) % 360.0,
+                    }
+
+            if target_snapshot is not None:
+                waypoint = {
+                    "vehicle_id": vehicle_id,
+                    "latitude": target_snapshot["lat"],
+                    "longitude": target_snapshot["lon"],
+                }
+                shared_waypoints[vehicle_id] = waypoint
+                await broadcast_ui({"op": "waypoint_overlay", "waypoint": waypoint})
+                await _dispatch_vehicle_command(
+                    vehicle_id,
+                    {
+                        "type": "waypoint",
+                        "target": {
+                            "latitude": target_snapshot["lat"],
+                            "longitude": target_snapshot["lon"],
+                            "altitude": target_snapshot["alt"],
+                        },
+                        "heading": target_snapshot["heading"],
+                    },
+                    source="follow_vehicle",
+                    emit_ack=False,
+                    write_log=False,
+                )
+
+            await asyncio.sleep(period_s)
+    except asyncio.CancelledError:
+        return
+    finally:
+        current_task = _follow_vehicle_tasks.get(vehicle_id)
+        if current_task is asyncio.current_task():
+            _follow_vehicle_tasks.pop(vehicle_id, None)
 
 
 async def _start_rtb_follow(vehicle_id: str, source: str) -> None:

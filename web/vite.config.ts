@@ -4,6 +4,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
 const OPENMCT_DIST = join(__dirname, "node_modules", "openmct", "dist");
+const LEAFLET_DIST = join(__dirname, "node_modules", "leaflet", "dist");
 const MIME: Record<string, string> = {
   ".js": "text/javascript",
   ".css": "text/css",
@@ -16,15 +17,15 @@ const MIME: Record<string, string> = {
   ".map": "application/json",
 };
 
-// The Docker image copies OpenMCT to /vendor/openmct; mirror that in dev.
-function serveOpenMct(): Plugin {
+// The Docker image copies OpenMCT and Leaflet to /vendor; mirror that in dev.
+function serveVendor(mount: string, dist: string): Plugin {
   return {
-    name: "serve-openmct",
+    name: `serve-${mount}`,
     configureServer(server) {
-      server.middlewares.use("/vendor/openmct", (req, res, next) => {
+      server.middlewares.use(`/vendor/${mount}`, (req, res, next) => {
         const relative = normalize(decodeURIComponent((req.url ?? "/").split("?")[0])).replace(/^([/\\])+/, "");
-        const file = join(OPENMCT_DIST, relative);
-        if (!file.startsWith(OPENMCT_DIST) || !existsSync(file) || !statSync(file).isFile()) {
+        const file = join(dist, relative);
+        if (!file.startsWith(dist) || !existsSync(file) || !statSync(file).isFile()) {
           next();
           return;
         }
@@ -37,7 +38,7 @@ function serveOpenMct(): Plugin {
 
 export default defineConfig({
   base: process.env.GITHUB_PAGES === "true" ? "/yp_ground_station/" : "/",
-  plugins: [react(), serveOpenMct()],
+  plugins: [react(), serveVendor("openmct", OPENMCT_DIST), serveVendor("leaflet", LEAFLET_DIST)],
   // Preserve dynamic-import boundaries. Grouping React/Three manually pulls
   // shared React helpers into the 3D chunk and makes the map preload it.
   server: {

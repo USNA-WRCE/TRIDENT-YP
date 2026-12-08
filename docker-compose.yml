@@ -69,8 +69,10 @@ services:
       AXIS_CAMERA_AFT_HOST: "10.10.40.11"
       LOG_EXPORT_ON_SHUTDOWN: "true"
       LOG_EXPORT_DIR: /data/logs
+      ARTIFACTS_DIR: /data/artifacts
       AXIS_CAMERA_AFT_HEADING_DEG: "180"
     volumes:
+      - ./data/artifacts:/data/artifacts
       - ./data/auth:/data/auth
       - ./data/tiles:/data/tiles:ro
       - ./data/tile-cache:/data/tile-cache
@@ -434,6 +436,46 @@ services:
       - ./data/umaa:/data/umaa
     depends_on:
       - yp-server
+
+  #ollama:
+  #  image: ollama/ollama:latest
+  #  restart: unless-stopped
+  #  ports:
+  #    - "11434:11434"
+  #  volumes:
+  #    - ./data/ollama:/root/.ollama
+
+  #mumble-agent:
+  #  build:
+  #    context: .
+  #    dockerfile: services/mumble_agent/Dockerfile
+  #  restart: unless-stopped
+  #  extra_hosts:
+  #    - "host.docker.internal:host-gateway"
+  #  environment:
+  #    TRIDENT_URL: http://yp-server:8000
+  #    TRIDENT_TOKEN: "${TRIDENT_TOKEN:-}"
+  #    TRIDENT_ADMIN_USERNAME: "${TRIDENT_ADMIN_USERNAME:-admin}"
+  #    TRIDENT_ADMIN_PASSWORD: "${TRIDENT_ADMIN_PASSWORD:-admin}"
+  #    MUMBLE_HOST: "${MUMBLE_HOST:-host.docker.internal}"
+  #    MUMBLE_PORT: "${MUMBLE_PORT:-64738}"
+  #    MUMBLE_USERNAME: "${MUMBLE_USERNAME:-TRIDENT-Agent}"
+  #    MUMBLE_PASSWORD: "${MUMBLE_PASSWORD:-usna1845}"
+  #    MUMBLE_CHANNEL: "${MUMBLE_CHANNEL:-}"
+  #    AGENT_WAKE_WORD: "${AGENT_WAKE_WORD:-}"
+  #    AGENT_TTS_ENABLED: "${AGENT_TTS_ENABLED:-true}"
+  #    VOSK_MODEL_PATH: /data/vosk_models/vosk-model-small-en-us-0.15
+  #    PIPER_MODEL_PATH: /data/voice_models/en_US-lessac-medium.onnx
+  #    OLLAMA_URL: http://ollama:11434
+  #    OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:7b-instruct}"
+  #  volumes:
+  #    - ./data/vosk_models:/data/vosk_models:ro
+  #    - ./data/piper_voice:/data/voice_models:ro
+  #  depends_on:
+  #    yp-server:
+  #      condition: service_healthy
+  #    ollama:
+  #      condition: service_started
 
 volumes:
   influx-data:

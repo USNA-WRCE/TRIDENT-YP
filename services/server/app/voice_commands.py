@@ -279,6 +279,6 @@ def parse_voice_command(
         "summary": summary,
         "requires_confirmation": confirmation_mode == "all"
         or (confirmation_mode == "risky" and command["type"] in {
-            "takeoff", "search_grid", "waypoint", "rtb", "land_on_boat",
+            "takeoff", "search_grid", "waypoint", "rtb", "land_on_boat", "follow_vehicle",
         }),
     }

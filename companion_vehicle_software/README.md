@@ -28,6 +28,13 @@ repository and rebuild the bundle to keep deployments consistent. Bundling
 requires a new destination directory so an existing Pi configuration is never
 overwritten by accident.
 
+The Apache bridge reads corrected water depth from the CHCNAV hydrographic TCP
+stream independently of MAVLink. The default endpoint is `192.168.53.254:30001`;
+set `hydro_ip` and `hydro_port` in its `config.json` or use the `HYDRO_IP` and
+`HYDRO_PORT` environment variables when those settings are absent. Depth is
+reported as `water_depth_m` in meters; it becomes null after 10 seconds without
+a valid reading or when the stream disconnects.
+
 The UMAA bundle includes the loopback bridge and its diagnostics entrypoint.
 Installing its Python requirements is sufficient for loopback operation; a real
 RTI deployment also needs the RTI Connext SDK and vehicle-generated DDS types.

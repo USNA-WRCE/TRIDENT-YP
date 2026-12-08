@@ -11,6 +11,8 @@ interface CommandAcknowledgement {
     target?: { altitude?: number };
     grid_size_m?: number;
     mode?: string;
+    target_vehicle_id?: string;
+    standoff_m?: number;
   };
 }
 
@@ -27,7 +29,7 @@ export function commandAckSpeech(payload: CommandAcknowledgement): string | null
   if (payload.delivered === false) {
     return `The ${command.type.replace(/_/g, " ")} command for ${vehicleId} was not delivered because its vehicle connection is unavailable.`;
   }
-  switch (command.type as Command["type"] | "mob") {
+  switch (command.type as Command["type"] | "mob" | "follow_vehicle") {
     case "takeoff":
       return `Takeoff command sent to ${vehicleId} to ${Number(command.altitude_m ?? 15).toFixed(1)} meters.`;
     case "waypoint": {
@@ -38,6 +40,8 @@ export function commandAckSpeech(payload: CommandAcknowledgement): string | null
       return `Search grid command sent to ${vehicleId} for a ${Number(command.grid_size_m ?? 200)} meter grid.`;
     case "rtb":
       return `Return to the YP vessel started for ${vehicleId}.`;
+    case "follow_vehicle":
+      return `Follow command started for ${vehicleId} trailing ${String(command.target_vehicle_id || "target")} at ${Number(command.standoff_m ?? 20)} meters.`;
     case "land_on_boat":
       return `Landing guidance to the YP vessel started for ${vehicleId}.`;
     case "mob":
