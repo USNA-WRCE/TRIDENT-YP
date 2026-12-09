@@ -670,47 +670,40 @@ async def telemetry_loop() -> None:
                 # 2. Check for MAVLink telemetry (non-blocking).
                 # Skip MAVLink reads while a SAR mission thread holds the lock to avoid
                 # consuming COMMAND_ACKs that the mission sequence is waiting for.
-                mission_busy = _sar_mission_lock.locked()
-                telemetry_sample = None
-                received = 0
-                while not mission_busy and received < 20:
+                msg = None
+                if not _sar_mission_lock.locked():
                     msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT"], blocking=False)
-                    if msg is None:
-                        break
-                    received += 1
+                if msg is not None or _sar_mission_lock.locked():
                     last_mav_rx = time.time()
-                    if msg.get_type() == "EXTENDED_SYS_STATE":
-                        _landed_state = msg.landed_state
-                    elif msg.get_type() == "HEARTBEAT":
-                        if msg.get_srcSystem() == master.target_system and msg.get_srcComponent() == master.target_component:
-                            _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                            try:
-                                _current_mode = master.flightmode
-                            except Exception:
-                                pass
-                            if not _armed_state:
-                                behavior_tracker.set(BEHAVIOR_IDLE)
-                            else:
-                                behavior_tracker.observe_mode(_current_mode)
-                    elif msg.get_type() in ("GPS_RAW_INT", "GPS2_RAW"):
-                        await ws.send(json.dumps(build_telemetry(VEHICLE_ID, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
-                    else:
-                        lat = msg.lat / 1e7
-                        lon = msg.lon / 1e7
-                        alt = msg.relative_alt / 1000.0
-                        heading_raw = getattr(msg, "hdg", None)
-                        heading = (heading_raw / 100.0) if heading_raw is not None and heading_raw != 65535 else None
-                        _update_vehicle_state(lat, lon, alt, heading)
-                        telemetry_sample = (lat, lon, alt, heading)
-
-                now = time.time()
-                if mission_busy:
-                    last_mav_rx = now
-                elif now - last_mav_rx > 5.0:
+                elif time.time() - last_mav_rx > 5.0:
                     raise ConnectionError("MAVLink connection lost (no telemetry for 5s)")
                 
                 # 3. Process and send telemetry at the specified SEND_HZ rate
-                if telemetry_sample is None:
+                now = time.time()
+                telemetry_sample = None
+                if msg is not None and msg.get_type() == "EXTENDED_SYS_STATE":
+                    _landed_state = msg.landed_state
+                elif msg is not None and msg.get_type() == "HEARTBEAT":
+                    _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    try:
+                        _current_mode = master.flightmode
+                    except Exception:
+                        pass
+                    if not _armed_state:
+                        behavior_tracker.set(BEHAVIOR_IDLE)
+                    else:
+                        behavior_tracker.observe_mode(_current_mode)
+                elif msg is not None and msg.get_type() in ("GPS_RAW_INT", "GPS2_RAW"):
+                    await ws.send(json.dumps(build_telemetry(VEHICLE_ID, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
+                elif msg is not None:
+                    lat = msg.lat / 1e7
+                    lon = msg.lon / 1e7
+                    alt = msg.relative_alt / 1000.0
+                    heading_raw = getattr(msg, "hdg", None)
+                    heading = (heading_raw / 100.0) if heading_raw is not None and heading_raw != 65535 else None
+                    _update_vehicle_state(lat, lon, alt, heading)
+                    telemetry_sample = (lat, lon, alt, heading)
+                else:
                     telemetry_sample = _snapshot_sar_telemetry()
                     if telemetry_sample is not None:
                         _update_vehicle_state(*telemetry_sample)

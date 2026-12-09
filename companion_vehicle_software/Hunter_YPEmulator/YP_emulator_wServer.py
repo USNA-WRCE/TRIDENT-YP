@@ -264,7 +264,7 @@ async def handle_index(request):
     return web.Response(text=html, content_type="text/html")
 
 async def handle_status_api(request):
-    if system_status["last_hb_time"] > 0 and time.time() - system_status["last_hb_time"] > 4.0:
+    if time.time() - system_status["last_hb_time"] > 4.0:
         system_status["cube_connected"] = False
         system_status["cube_status"] = "Heartbeat Lost"
     return web.json_response(system_status)
@@ -526,7 +526,6 @@ async def mavlink_loop(current_config: dict):
     while not reconnect_event.is_set():
         system_status["cube_status"] = "Connecting..."
         system_status["cube_connected"] = False
-        system_status["last_hb_time"] = 0
         print(f"Connecting to Cube on {port} at {baud} baud...")
 
         try:
@@ -590,20 +589,16 @@ async def mavlink_loop(current_config: dict):
                             master.mav.gps_rtcm_data_send(flags, data_len, padded_payload)
                         except Exception as e:
                             print(f"[RTCM] MAVLink send error: {e}")
-received = 0
-                while received < 20:
-                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
-                    if not msg:
-                        break
-                    received += 1
-                    now = time.time()
-                    system_status["cube_connected"] = True
-                    system_status["cube_status"] = "Connected"
-                    system_status["last_hb_time"] = now
+
+                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
+                if msg:
                     msg_type = msg.get_type()
                     
                     if msg_type == "HEARTBEAT":
                         if msg.get_srcSystem() == master.target_system and msg.get_srcComponent() == master.target_component:
+                            system_status["cube_connected"] = True
+                            system_status["cube_status"] = "Connected"
+                            system_status["last_hb_time"] = time.time()
                             system_status["armed"] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                             try:
                                 system_status["flight_mode"] = master.flightmode
@@ -621,6 +616,7 @@ received = 0
                             pass
 
                     elif msg_type == "GLOBAL_POSITION_INT":
+                        now = time.time()
                         if (now - last_send) >= (1.0 / hz):
                             lat = msg.lat / 1e7
                             lon = msg.lon / 1e7
@@ -629,11 +625,6 @@ received = 0
                             speed = math.sqrt(msg.vx**2 + msg.vy**2) / 100.0
 
                             queue_telemetry(v_id, lat, lon, alt, heading, speed)
-                            last_send = now
-
-                if system_status["last_hb_time"] > 0 and (time.time() - system_status["last_hb_time"] > 5.0):
-                    print("[WARNING] Cube heartbeat timeout. Reconnecting...")
-                    break(v_id, lat, lon, alt, heading, speed)
                             last_send = now
 
                 await asyncio.sleep(0.01)

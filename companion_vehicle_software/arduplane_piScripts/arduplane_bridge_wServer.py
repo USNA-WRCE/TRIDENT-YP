@@ -1087,7 +1087,7 @@ async def telemetry_loop(cfg: dict) -> None:
     vehicle_id, send_hz = cfg["vehicle_id"], float(cfg["send_hz"])
     video_url = cfg.get("video_url") or _default_video_url()
 
-    system_status.update({"cube_connected": False, "cube_status": "Connecting...", "ws_connected": False, "ws_status": "Connecting...", "last_hb_time": 0})
+    system_status.update({"cube_connected": False, "cube_status": "Connecting...", "ws_connected": False, "ws_status": "Connecting..."})
     print(f"[INFO] Connecting to MAVLink {cfg['mavlink_url']} @ {cfg['mavlink_baud']}")
     master = await asyncio.to_thread(_connect_mavlink, cfg["mavlink_url"], int(cfg["mavlink_baud"]))
     with _mav_lock:
@@ -1138,9 +1138,6 @@ async def telemetry_loop(cfg: dict) -> None:
                                 break
                             received += 1
                             last_mav_rx = time.time()
-                            system_status["last_hb_time"] = last_mav_rx
-                            system_status["cube_connected"] = True
-                            system_status["cube_status"] = "Connected"
                             kind = msg.get_type()
                             if kind == "EXTENDED_SYS_STATE":
                                 _landed_state = msg.landed_state
@@ -1152,6 +1149,9 @@ async def telemetry_loop(cfg: dict) -> None:
                             elif kind == "HEARTBEAT":
                                 if msg.get_srcSystem() != master.target_system:
                                     continue
+                                system_status["last_hb_time"] = time.time()
+                                system_status["cube_connected"] = True
+                                system_status["cube_status"] = "Connected"
                                 _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                                 system_status["armed"] = _armed_state
                                 try:
@@ -1177,9 +1177,6 @@ async def telemetry_loop(cfg: dict) -> None:
                         now = time.time()
                         if mission_busy:
                             last_mav_rx = now
-                            system_status["last_hb_time"] = now
-                            system_status["cube_connected"] = True
-                            system_status["cube_status"] = "Connected"
                         elif now - last_mav_rx > 5.0:
                             raise MavlinkLost("no MAVLink traffic for 5s")
 
