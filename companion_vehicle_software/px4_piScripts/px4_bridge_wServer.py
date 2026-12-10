@@ -1162,18 +1162,23 @@ async def telemetry_loop(current_config: dict) -> None:
                     system_status["ws_connected"] = False
                     system_status["ws_status"] = "Disconnected"
 
-            msg = None
-            if not _pause_telemetry.is_set():
-                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE", "COMMAND_ACK", "STATUSTEXT"], blocking=False)
-           
+            mission_busy = _pause_telemetry.is_set()
             now = time.time()
             if system_status["cube_connected"] and (now - system_status["last_hb_time"] > 5.0):
                 print("\n[WARNING] Heartbeat timeout or socket dead. Forcing reconnect...")
                 reconnect_event.set()
                 break
-                
+
             telemetry_sample = None
-            if msg is not None:
+            # Drain the buffer each tick so HEARTBEAT isn't stuck behind a backlog.
+            msgs = []
+            while not mission_busy and len(msgs) < 50:
+                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE", "COMMAND_ACK", "STATUSTEXT"], blocking=False)
+                if m is None:
+                    break
+                msgs.append(m)
+
+            for msg in msgs:
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
                     system_status["last_hb_time"] = now
@@ -1219,7 +1224,8 @@ async def telemetry_loop(current_config: dict) -> None:
                     telemetry_sample = (lat, lon, alt, heading)
                 elif msg_type == "EXTENDED_SYS_STATE":
                     _landed_state = msg.landed_state
-            else:
+
+            if not msgs:
                 telemetry_sample = _snapshot_sar_telemetry()
                 if telemetry_sample is not None: _update_vehicle_state(*telemetry_sample)
 

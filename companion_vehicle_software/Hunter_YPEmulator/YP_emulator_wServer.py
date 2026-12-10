@@ -590,8 +590,14 @@ async def mavlink_loop(current_config: dict):
                         except Exception as e:
                             print(f"[RTCM] MAVLink send error: {e}")
 
-                msg = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
-                if msg:
+                # Drain the buffer each tick so HEARTBEAT isn't stuck behind a backlog.
+                msgs = []
+                while len(msgs) < 50:
+                    m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
+                    if m is None:
+                        break
+                    msgs.append(m)
+                for msg in msgs:
                     msg_type = msg.get_type()
                     
                     if msg_type == "HEARTBEAT":
