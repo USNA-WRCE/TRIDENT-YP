@@ -45,29 +45,25 @@ export function assignVehicleIconColors(
   vehicles: Vehicle[],
   previous: Record<string, Vehicle>,
 ): Record<string, Vehicle> {
-  const counts = new Map<VehicleType, Map<string, number>>();
+  const counts = new Map<string, number>();
   const assigned = vehicles.map((vehicle) => {
     const old = previous[vehicle.vehicle_id];
-    const iconColor = vehicle.connected && vehicle.vehicle_type !== "yp" && old?.connected && old.vehicle_type === vehicle.vehicle_type
+    const iconColor = vehicle.connected && vehicle.vehicle_type !== "yp" && old?.connected && old.vehicle_type !== "yp"
       ? old.iconColor
       : undefined;
     if (iconColor) {
-      const typeCounts = counts.get(vehicle.vehicle_type) ?? new Map<string, number>();
-      typeCounts.set(iconColor, (typeCounts.get(iconColor) ?? 0) + 1);
-      counts.set(vehicle.vehicle_type, typeCounts);
+      counts.set(iconColor, (counts.get(iconColor) ?? 0) + 1);
     }
     return { ...vehicle, iconColor };
   });
 
   for (const vehicle of assigned) {
     if (!vehicle.connected || vehicle.vehicle_type === "yp" || vehicle.iconColor) continue;
-    const typeCounts = counts.get(vehicle.vehicle_type) ?? new Map<string, number>();
     const color = VEHICLE_ICON_COLORS.reduce((best, candidate) =>
-      (typeCounts.get(candidate) ?? 0) < (typeCounts.get(best) ?? 0) ? candidate : best,
+      (counts.get(candidate) ?? 0) < (counts.get(best) ?? 0) ? candidate : best,
     );
     vehicle.iconColor = color;
-    typeCounts.set(color, (typeCounts.get(color) ?? 0) + 1);
-    counts.set(vehicle.vehicle_type, typeCounts);
+    counts.set(color, (counts.get(color) ?? 0) + 1);
   }
   return Object.fromEntries(assigned.map((vehicle) => [vehicle.vehicle_id, vehicle]));
 }
