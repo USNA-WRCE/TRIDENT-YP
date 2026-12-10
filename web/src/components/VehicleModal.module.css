@@ -48,6 +48,14 @@
 .modalActions .stream { background: #16a34a; }
 .modalActions button:disabled { background: #475569; color: #94a3b8; cursor: not-allowed; opacity: 0.6; }
 
+.metrics.compact { grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 8px 12px; }
+.metrics.compact .metric { padding: 5px 6px; }
+.metrics.compact .metric span { margin-bottom: 2px; font-size: 10px; }
+.metrics.compact .metric strong { font-size: 12px; }
+.compactShip { margin-top: 6px !important; padding-top: 6px !important; }
+.modalActions.compact { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0 12px 12px; margin-top: 6px !important; }
+.modalActions.compact button { min-height: 30px; gap: 4px; padding: 0 6px; font-size: 11px; }
+
 .colorPanel { display: block; padding: 0 16px 16px; }
 .colorSwatches { display: flex; flex-wrap: wrap; gap: 8px; }
 .colorSwatch { width: 30px; height: 30px; border: 2px solid #fff; border-radius: 999px; box-shadow: 0 0 0 1px #cbd5e1; cursor: pointer; }

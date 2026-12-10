@@ -12,6 +12,7 @@ Fixed-wing adaptations versus the ArduCopter bridge:
 """
 import asyncio
 import json
+import math
 import os
 import socket
 import threading
@@ -468,6 +469,9 @@ def _normalize_mode(mode: str) -> str | None:
 
 def _clamp_alt(alt_m: float | None) -> float:
     return max(PLANE_MIN_ALT_M, float(alt_m) if alt_m is not None else PLANE_MIN_ALT_M)
+
+
+_attitude_deg = {"roll": None, "pitch": None}
 
 
 def _update_vehicle_state(lat, lon, alt, heading) -> None:
@@ -1133,7 +1137,7 @@ async def telemetry_loop(cfg: dict) -> None:
                         mission_busy = _sar_mission_lock.locked()
                         received = 0
                         while not mission_busy and received < 20:
-                            msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT", "VFR_HUD"], blocking=False)
+                            msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT", "VFR_HUD", "ATTITUDE"], blocking=False)
                             if msg is None:
                                 break
                             received += 1
@@ -1141,6 +1145,9 @@ async def telemetry_loop(cfg: dict) -> None:
                             kind = msg.get_type()
                             if kind == "EXTENDED_SYS_STATE":
                                 _landed_state = msg.landed_state
+                            elif kind == "ATTITUDE":
+                                _attitude_deg["roll"] = math.degrees(msg.roll)
+                                _attitude_deg["pitch"] = math.degrees(msg.pitch)
                             elif kind == "VFR_HUD":
                                 system_status["airspeed_ms"] = round(msg.airspeed, 1)
                                 system_status["groundspeed_ms"] = round(msg.groundspeed, 1)
@@ -1184,6 +1191,7 @@ async def telemetry_loop(cfg: dict) -> None:
                             lat, lon, alt, heading = telemetry_sample
                             await ws.send(json.dumps(build_telemetry(
                                 vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading,
+                                roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"],
                                 behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state, autopilot="ardupilot",
                             )))
                             last_send_time = now

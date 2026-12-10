@@ -66,6 +66,8 @@ def build_telemetry(
     longitude: Optional[float] = None,
     altitude: Optional[float] = None,
     heading: Optional[float] = None,
+    roll: Optional[float] = None,
+    pitch: Optional[float] = None,
     behavior: Optional[str] = None,
     mode: Optional[str] = None,
     armed: Optional[bool] = None,
@@ -87,6 +89,10 @@ def build_telemetry(
         payload["position"] = {"latitude": latitude, "longitude": longitude, "altitude": 0.0 if altitude is None else altitude}
     if heading is not None:
         payload["heading"] = heading
+    if roll is not None:
+        payload["roll"] = roll
+    if pitch is not None:
+        payload["pitch"] = pitch
     if behavior is not None:
         payload["behavior"] = behavior
     if mode is not None:

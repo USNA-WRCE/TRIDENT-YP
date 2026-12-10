@@ -43,6 +43,7 @@ import { VideoViewer } from "./components/VideoViewer";
 import { CameraPanel } from "./components/CameraPanel";
 import { VoiceControl } from "./components/VoiceControl";
 import { HistoryExplorer } from "./components/HistoryExplorer";
+import { HudWindow } from "./components/HudWindow";
 import { FitAllControl, FollowYpCenter, SarPatternOverlay, VehicleLayer, WaypointCrosshair, YpRangeRings, type WaypointMarker } from "./components/map/VehicleLayers";
 import { assignVehicleIconColors, vehicleMarkerColor, vehicleTrailColor } from "./utils/vehicleStyle";
 import { selectYpVehicle } from "./utils/ypVehicle";
@@ -446,6 +447,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const mapMenuToggleRef = useRef<HTMLButtonElement | null>(null);
   
   const [activeTab, setActiveTab] = useState<"map" | "mission" | "planner" | "history">("map");
+  const [hudVehicleId, setHudVehicleId] = useState<string | null>(null);
 
   const onCommandIssued = (vehicleId: string, commandType: string, clearWaypoint = true) => {
     if (clearWaypoint && BEHAVIOR_COMMANDS_CLEARING_WAYPOINT.has(commandType)) {
@@ -1756,6 +1758,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           canCommand={!VIEW_MODE || isSimVehicle(selected.vehicle_id)}
           landOnBoatReady={Boolean(rtbFollowState[selected.vehicle_id])}
           onClose={() => setSelected(null)}
+          onPopOutHud={() => {
+            setHudVehicleId(selected.vehicle_id);
+            setSelected(null);
+          }}
           onRtb={() => {
             command(selected.vehicle_id, { type: "cancel_sar" });
             command(selected.vehicle_id, { type: "rtb" });
@@ -1829,6 +1835,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             setSelected(null);
           }}
         />
+      )}
+
+      {activeTab === "map" && hudVehicleId && vehicles[hudVehicleId] && (
+        <HudWindow vehicle={vehicles[hudVehicleId]} onClose={() => setHudVehicleId(null)} />
       )}
 
       {streamVehicleId && (

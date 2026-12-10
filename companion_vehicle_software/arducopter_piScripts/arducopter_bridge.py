@@ -151,6 +151,9 @@ def _ui_ws_url() -> str:
     return base
 
 
+_attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
+
+
 def _update_vehicle_state(lat: float, lon: float, alt: float, heading: float | None) -> None:
     with _vehicle_state_lock:
         _vehicle_state["lat"] = lat
@@ -691,7 +694,7 @@ async def telemetry_loop() -> None:
                 # 2. Check for MAVLink telemetry
                 msg = None
                 if not _sar_mission_lock.locked():
-                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT"], blocking=False)
+                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT", "ATTITUDE"], blocking=False)
                
                 if msg is not None or _sar_mission_lock.locked():
                     last_mav_rx = time.time()
@@ -702,6 +705,9 @@ async def telemetry_loop() -> None:
                 telemetry_sample = None
                 if msg is not None and msg.get_type() == "EXTENDED_SYS_STATE":
                     _landed_state = msg.landed_state
+                elif msg is not None and msg.get_type() == "ATTITUDE":
+                    _attitude_deg["roll"] = math.degrees(msg.roll)
+                    _attitude_deg["pitch"] = math.degrees(msg.pitch)
                 elif msg is not None and msg.get_type() == "HEARTBEAT":
                     _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                     try:
@@ -732,7 +738,7 @@ async def telemetry_loop() -> None:
 
                     lat, lon, alt, heading = telemetry_sample
 
-                    payload = build_telemetry(VEHICLE_ID, VEHICLE_TYPE, autopilot="ardupilot", latitude=lat, longitude=lon, altitude=alt, heading=heading, behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state)
+                    payload = build_telemetry(VEHICLE_ID, VEHICLE_TYPE, autopilot="ardupilot", latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state)
                     json_payload = json.dumps(payload)
 
                     await ws.send(json_payload)

@@ -423,6 +423,9 @@ def _ui_ws_url(base_url: str) -> str:
     return base
 
 
+_attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
+
+
 def _update_vehicle_state(lat: float, lon: float, alt: float, heading: float | None) -> None:
     with _vehicle_state_lock:
         _vehicle_state.update({"lat": lat, "lon": lon, "alt": alt, "heading_deg": heading, "stamp": time.time()})
@@ -908,7 +911,7 @@ async def telemetry_loop(current_config: dict) -> None:
             # Drain the buffer each tick so HEARTBEAT isn't stuck behind a backlog.
             msgs = []
             while not mission_busy and len(msgs) < 50:
-                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE"], blocking=False)
+                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE", "ATTITUDE"], blocking=False)
                 if m is None:
                     break
                 msgs.append(m)
@@ -947,6 +950,9 @@ async def telemetry_loop(current_config: dict) -> None:
                     telemetry_sample = (lat, lon, alt, heading)
                 elif msg_type == "EXTENDED_SYS_STATE":
                     _landed_state = msg.landed_state
+                elif msg_type == "ATTITUDE":
+                    _attitude_deg["roll"] = math.degrees(msg.roll)
+                    _attitude_deg["pitch"] = math.degrees(msg.pitch)
 
             if not msgs:
                 telemetry_sample = _snapshot_sar_telemetry()
@@ -957,7 +963,7 @@ async def telemetry_loop(current_config: dict) -> None:
                 try:
                     if telemetry_sample is not None and (now - last_send_time) >= (1.0 / send_hz):
                         lat, lon, alt, heading = telemetry_sample
-                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state)))
+                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state)))
                         last_send_time = now
 
                     if now - last_video_send_time >= 60.0:

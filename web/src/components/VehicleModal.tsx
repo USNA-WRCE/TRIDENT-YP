@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Activity, Anchor, Brush, CircleDashed, Maximize2, PlaneTakeoff, Power, PowerOff, RotateCcw, Route, Video, X } from "lucide-react";
+import { Activity, Anchor, Brush, CircleDashed, ExternalLink, Maximize2, PlaneTakeoff, Power, PowerOff, RotateCcw, Route, Video, X } from "lucide-react";
 
 import type { Vehicle, VehicleType } from "../types";
 import { calculateRelativePosition } from "../utils/geo";
 import { isSarBehavior } from "../utils/behavior";
 import styles from "./VehicleModal.module.css";
+import { AttitudeHud } from "./AttitudeHud";
 
 type VehicleModalProps = {
   vehicle: Vehicle;
@@ -12,6 +13,7 @@ type VehicleModalProps = {
   canCommand?: boolean;
   landOnBoatReady?: boolean;
   onClose: () => void;
+  onPopOutHud: () => void;
   onLandOnBoat: () => void;
   onRtb: () => void;
   onEndSar: () => void;
@@ -79,6 +81,7 @@ export function VehicleModal({
   canCommand = true,
   landOnBoatReady = false,
   onClose,
+  onPopOutHud,
   onLandOnBoat,
   onRtb,
   onEndSar,
@@ -91,6 +94,7 @@ export function VehicleModal({
   onTakeoff,
 }: VehicleModalProps) {
   const position = vehicle.position;
+  const hasAttitude = vehicle.roll != null && vehicle.pitch != null;
   const sarMissionActive = isSarBehavior(vehicle.behavior);
   const [showColorPalette, setShowColorPalette] = useState(false);
   const [showModeSelector, setShowModeSelector] = useState(false);
@@ -148,8 +152,9 @@ export function VehicleModal({
         <div style={{ flex: 1 }}><h2>{vehicle.vehicle_id}</h2><p>{vehicle.connected ? "Connected" : "Last seen offline"}</p></div>
         <button className="icon-button" title="Close" onPointerDown={(event) => event.stopPropagation()} onClick={onClose}><X size={20} /></button>
       </div>
-      <div className={styles.metrics}>
-        <Metric label="Latitude" value={position?.latitude.toFixed(6) ?? "--"} /><Metric label="Longitude" value={position?.longitude.toFixed(6) ?? "--"} /><Metric label="Altitude" value={`${(position?.altitude ?? 0).toFixed(1)} m`} /><Metric label="Heading" value={`${(vehicle.heading ?? 0).toFixed(0)} deg`} /><Metric label="Battery" value={vehicle.battery?.percentage == null ? "--" : `${Math.round(vehicle.battery.percentage * 100)}%`} /><Metric label="Behavior" value={vehicle.behavior ? vehicle.behavior.replace(/_/g, " ") : "--"} />
+      {hasAttitude && <div style={{ position: "relative" }}><AttitudeHud roll={vehicle.roll!} pitch={vehicle.pitch!} heading={vehicle.heading} altitude={position?.altitude} /><button className="icon-button" title="Pop out HUD to its own tab" onClick={onPopOutHud} style={{ position: "absolute", top: 24, left: 4, width: 22, height: 22, minHeight: 0, padding: 0 }}><ExternalLink size={12} /></button></div>}
+      <div className={hasAttitude ? `${styles.metrics} ${styles.compact}` : styles.metrics}>
+        {!hasAttitude && <><Metric label="Latitude" value={position?.latitude.toFixed(6) ?? "--"} /><Metric label="Longitude" value={position?.longitude.toFixed(6) ?? "--"} /><Metric label="Altitude" value={`${(position?.altitude ?? 0).toFixed(1)} m`} /><Metric label="Heading" value={`${(vehicle.heading ?? 0).toFixed(0)} deg`} /></>}<Metric label="Battery" value={vehicle.battery?.percentage == null ? "--" : `${Math.round(vehicle.battery.percentage * 100)}%`} /><Metric label="Behavior" value={vehicle.behavior ? vehicle.behavior.replace(/_/g, " ") : "--"} />
         {vehicle.gps_fix && (() => {
           const stale = isGpsFixStale(vehicle.gps_fix!.stamp);
           const tone = stale ? undefined : gpsFixQuality(vehicle.gps_fix!.fix_type);
@@ -165,8 +170,8 @@ export function VehicleModal({
           );
         })()}
       </div>
-      {relativePos && <div style={{ marginTop: "15px", paddingTop: "15px", borderTop: "1px solid #334155" }}><div style={{ fontSize: "12px", fontWeight: "bold", color: "#94a3b8", marginBottom: "8px", textTransform: "uppercase" }}>Ship Reference Frame (FLU)</div><div className={styles.metrics}><Metric label="X (Forward)" value={`${relativePos.x > 0 ? "+" : ""}${relativePos.x.toFixed(1)} m`} /><Metric label="Y (Left/Port)" value={`${relativePos.y > 0 ? "+" : ""}${relativePos.y.toFixed(1)} m`} /><Metric label="Z (Up)" value={`${relativePos.z > 0 ? "+" : ""}${relativePos.z.toFixed(1)} m`} /><Metric label="Radial Dist." value={`${relativePos.distance.toFixed(1)} m`} /></div></div>}
-      <div className={styles.modalActions} style={{ marginTop: "15px" }}>
+      {relativePos && <div className={hasAttitude ? styles.compactShip : undefined} style={{ marginTop: "15px", paddingTop: "15px", borderTop: "1px solid #334155" }}><div style={{ fontSize: "12px", fontWeight: "bold", color: "#94a3b8", marginBottom: "8px", textTransform: "uppercase" }}>Ship Reference Frame (FLU)</div><div className={hasAttitude ? `${styles.metrics} ${styles.compact}` : styles.metrics}><Metric label="X (Forward)" value={`${relativePos.x > 0 ? "+" : ""}${relativePos.x.toFixed(1)} m`} /><Metric label="Y (Left/Port)" value={`${relativePos.y > 0 ? "+" : ""}${relativePos.y.toFixed(1)} m`} /><Metric label="Z (Up)" value={`${relativePos.z > 0 ? "+" : ""}${relativePos.z.toFixed(1)} m`} /><Metric label="Radial Dist." value={`${relativePos.distance.toFixed(1)} m`} /></div></div>}
+      <div className={hasAttitude ? `${styles.modalActions} ${styles.compact}` : styles.modalActions} style={{ marginTop: "15px" }}>
         {canCommand && <button className={styles.secondary} onClick={onEndSar} disabled={!sarMissionActive} title={sarMissionActive ? "Stop active SAR mission" : "No active SAR mission"}><CircleDashed size={18} />End SAR Mission</button>}
         {canCommand && <button className={styles.danger} onClick={onRtb}><RotateCcw size={18} />RTB</button>}
         {canCommand && (

@@ -813,6 +813,13 @@ async def _run_mavlink_bridge(
                 _mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, int(1e6 / 2), 0, 0, 0, 0, 0,
             )
         )
+        await asyncio.to_thread(
+            lambda: master.mav.command_long_send(
+                master.target_system, master.target_component,
+                _mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                _mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, int(1e6 / 10), 0, 0, 0, 0, 0,
+            )
+        )
 
         # ------------------------------------------------------------------ #
         # Dedicated MAVLink I/O thread                                        #
@@ -823,6 +830,7 @@ async def _run_mavlink_bridge(
             min_pos_interval = 1.0 / send_hz
             last_pos_time = 0.0
             last_gps_fix_time = 0.0
+            last_att_time = 0.0
             active_ship_relative: Optional[dict[str, Any]] = None
             last_rx = time.time()
 
@@ -883,7 +891,7 @@ async def _run_mavlink_bridge(
 
                 # Blocking read — wakes up as soon as a message arrives
                 msg = m.recv_match(
-                    type=["GLOBAL_POSITION_INT", "SYS_STATUS", "BATTERY_STATUS", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW"],
+                    type=["GLOBAL_POSITION_INT", "SYS_STATUS", "BATTERY_STATUS", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "ATTITUDE"],
                     blocking=True,
                     timeout=0.1,
                 )
@@ -912,6 +920,10 @@ async def _run_mavlink_bridge(
                     if now - last_gps_fix_time < min_pos_interval:
                         continue
                     last_gps_fix_time = now
+                elif msg_type == "ATTITUDE":
+                    if now - last_att_time < min_pos_interval:
+                        continue
+                    last_att_time = now
 
                 try:
                     _inbound.put_nowait((msg_type, msg, now))
@@ -928,6 +940,7 @@ async def _run_mavlink_bridge(
         io_thread.start()
 
         last_battery_pct: Optional[float] = None
+        roll_pitch_deg: dict[str, float] = {}
 
         while True:
             if _link_lost.is_set():
@@ -1016,6 +1029,16 @@ async def _run_mavlink_bridge(
                     _set_sitl_behavior(vehicle_id, BEHAVIOR_IDLE)
                     await ingest_vehicle_message(build_event(
                         vehicle_id, info["vehicle_type"], EVENT_LAND_ON_BOAT_TOUCHDOWN, stamp=now,
+                    ))
+
+                elif msg_type == "ATTITUDE":
+                    roll_pitch_deg = {"roll": math.degrees(msg.roll), "pitch": math.degrees(msg.pitch)}
+                    await ingest_vehicle_message(build_telemetry(
+                        vehicle_id,
+                        info["vehicle_type"],
+                        autopilot={"ArduPilot": "ardupilot", "PX4": "px4"}.get(str(info.get("autopilot"))),
+                        stamp=now,
+                        **roll_pitch_deg,
                     ))
 
                 elif msg_type == "GLOBAL_POSITION_INT":
@@ -2981,6 +3004,10 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
 
         if heading is not None:
             vehicle["heading"] = heading
+        for attitude_key in ("roll", "pitch"):
+            attitude_value = payload.get(attitude_key)
+            if _is_finite_number(attitude_value):
+                vehicle[attitude_key] = float(attitude_value)
 
         if nav:
             with _sitl_nav_lock:

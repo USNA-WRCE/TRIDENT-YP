@@ -36,6 +36,8 @@ export interface Vehicle {
   position?: Position;
   history?: Position[];
   heading?: number;
+  roll?: number;
+  pitch?: number;
   battery?: {
     percentage?: number;
     voltage?: number;
