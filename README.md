@@ -71,6 +71,7 @@ docker compose up --build
 Open:
 
 - Web UI: `http://localhost:8080`
+- Fleet Status & Manager: `http://localhost:8080/fleet`
 - HTTPS web UI: `https://yp.test:8443` after completing the [voice command setup](#voice-commands)
 - API docs: `http://localhost:8000/docs`
 - API root/status links: `http://localhost:8000`
@@ -168,6 +169,24 @@ http://localhost:8080/?view=true
 ```
 
 Live telemetry remains available, but commands are blocked for real hardware vehicles, the Connections panel is hidden, and a **View only** badge is shown. Vehicles whose IDs start with `sim-` remain commandable.
+
+### Fleet Status & Manager
+
+Open `/fleet` (or `/fleet-status` / `/?fleet=true`) to view the standalone **Fleet Status & Manager** page:
+
+```text
+http://localhost:8080/fleet
+http://localhost:8080/?fleet=true
+```
+
+It displays a live table of all currently connected and recently disconnected vehicles, including:
+
+- **Server connection:** whether the vehicle has an active connection to `yp-server` or is currently disconnected.
+- **Current behavior:** the operating behavior reported by the vehicle (such as `Idle`, `Waypoint`, `Search Grid`, or `Ship Relative Trajectory`), along with flight mode and armed state when available.
+- **Video endpoint:** whether an active video stream (`streams` or `playback_url`) is available, the endpoint URL, and an **Open Stream** button to launch the WebRTC video viewer.
+- **Telemetry & time since last state update:** shows `Receiving telemetry` when fresh updates arrive within 5 seconds, or a live elapsed timer (`Xs` / `Xm Ys since last update`) and timestamp when telemetry is delayed or the vehicle is offline.
+
+When a vehicle disconnects due to a transient link drop, `yp-server` retains its last known state in memory as `connected: false` for `VEHICLE_RETENTION_SECONDS` (default `300` seconds / 5 minutes) before removing it completely. If the vehicle reconnects within that window, its expiry timer is canceled and it resumes active status immediately.
 
 ## Accounts and permissions
 
@@ -770,6 +789,7 @@ Runtime viewing caches only tiles requested by the active viewport. It does not 
 | `yp-server` | `TILE_MAX_CACHE_AGE_SECONDS` | `31536000` | Maximum cached tile age |
 | `yp-server` | `MAX_TILE_ZOOM` | `20` | Maximum proxy zoom |
 | `yp-server` | `VEHICLE_TTL_SECONDS` | `30` | Stale vehicle threshold |
+| `yp-server` | `VEHICLE_RETENTION_SECONDS` | `300` | Disconnected vehicle retention window before removal (seconds) |
 | `yp-server` | `HISTORY_MAX_POINTS` | `5000` | Position history limit |
 | `yp-server` | `MESSAGE_RETENTION_SECONDS` | `600` | Message retention |
 | `yp-server` | `MESSAGE_CLEANUP_INTERVAL_SECONDS` | `600` | Message cleanup interval |

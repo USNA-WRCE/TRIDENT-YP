@@ -133,7 +133,7 @@ class VehicleAPITests(DatabaseTestCase):
 
     def setUp(self):
         super().setUp()
-        for name in ("vehicles", "vehicle_queues", "ros_connections", "shared_waypoints",
+        for name in ("vehicles", "vehicle_queues", "_vehicle_expiry_handles", "ros_connections", "shared_waypoints",
                      "shared_sar_patterns", "shared_mission_plans", "shared_mission_completion_targets",
                      "shared_ship_relative_plans", "api_connections", "_sitl_nav_states"):
             patcher = patch.dict(getattr(main, name), {}, clear=True)
@@ -147,6 +147,11 @@ class VehicleAPITests(DatabaseTestCase):
             self.addCleanup(patcher.stop)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
+        self.addCleanup(self._cancel_expiry_handles)
+
+    def _cancel_expiry_handles(self):
+        for handle in list(main._vehicle_expiry_handles.values()):
+            handle.cancel()
 
     def make_token(self, **payload):
         response = self.client.post("/api/auth/service-tokens", json={"name": "script", **payload})

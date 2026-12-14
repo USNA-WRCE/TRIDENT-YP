@@ -25,7 +25,7 @@ class APIContractTests(DatabaseTestCase):
 
     def setUp(self):
         super().setUp()
-        for name in ("vehicles", "vehicle_queues", "ros_connections", "shared_waypoints",
+        for name in ("vehicles", "vehicle_queues", "_vehicle_expiry_handles", "ros_connections", "shared_waypoints",
                      "shared_sar_patterns", "shared_mission_plans", "shared_mission_completion_targets",
                      "shared_ship_relative_plans"):
             patcher = patch.dict(getattr(main, name), {}, clear=True)
@@ -39,6 +39,11 @@ class APIContractTests(DatabaseTestCase):
             self.addCleanup(patcher.stop)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
+        self.addCleanup(self._cancel_expiry_handles)
+
+    def _cancel_expiry_handles(self):
+        for handle in list(main._vehicle_expiry_handles.values()):
+            handle.cancel()
 
     def test_cookie_login_user_management_and_custom_permissions(self):
         response = self.login()
@@ -83,9 +88,30 @@ class APIContractTests(DatabaseTestCase):
                     self.assertEqual(snapshot["waypoints"][0]["latitude"], 38.91)
                     self.assertEqual(len(snapshot["vehicles"][0]["history"]), 1)
                 vehicle.close()
-                self.assertEqual(ui.receive_json(), {"op": "vehicle_removed", "vehicle_id": "boat-01"})
+                disconnect_update = ui.receive_json()
+                self.assertEqual(disconnect_update["op"], "vehicle_update")
+                self.assertEqual(disconnect_update["vehicle"]["vehicle_id"], "boat-01")
+                self.assertFalse(disconnect_update["vehicle"]["connected"])
         self.assertNotIn("boat-01", main.vehicle_queues)
-        self.assertEqual(self.client.get("/api/vehicles/boat-01").status_code, 404)
+        retained = self.client.get("/api/vehicles/boat-01")
+        self.assertEqual(retained.status_code, 200)
+        self.assertFalse(retained.json()["connected"])
+
+    def test_disconnected_vehicle_expires_after_retention_window(self):
+        with patch.object(main, "VEHICLE_RETENTION_SECONDS", 0):
+            with self.client.websocket_connect("/ws/ui") as ui:
+                self.assertEqual(ui.receive_json()["op"], "snapshot")
+                with self.client.websocket_connect("/ws/vehicle/boat-01") as vehicle:
+                    vehicle.send_json({
+                        "op": "telemetry", "vehicle_type": "usv", "behavior": "idle",
+                        "position": {"latitude": 38.9, "longitude": -76.4, "altitude": 0},
+                    })
+                    self.assertEqual(ui.receive_json()["op"], "vehicle_update")
+                disconnect_msg = ui.receive_json()
+                self.assertEqual(disconnect_msg["op"], "vehicle_update")
+                self.assertFalse(disconnect_msg["vehicle"]["connected"])
+                self.assertEqual(ui.receive_json(), {"op": "vehicle_removed", "vehicle_id": "boat-01"})
+            self.assertEqual(self.client.get("/api/vehicles/boat-01").status_code, 404)
 
     def test_gps_only_telemetry_merges_into_vehicle_state(self):
         with self.client.websocket_connect("/ws/ui") as ui:

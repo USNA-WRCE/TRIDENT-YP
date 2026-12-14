@@ -43,6 +43,7 @@ import { VideoViewer } from "./components/VideoViewer";
 import { CameraPanel } from "./components/CameraPanel";
 import { VoiceControl } from "./components/VoiceControl";
 import { HistoryExplorer } from "./components/HistoryExplorer";
+import { FleetStatusPage } from "./components/FleetStatusPage";
 import { HudWindow } from "./components/HudWindow";
 import { FitAllControl, FollowYpCenter, SarPatternOverlay, VehicleLayer, WaypointCrosshair, YpRangeRings, type WaypointMarker } from "./components/map/VehicleLayers";
 import { assignVehicleIconColors, vehicleMarkerColor, vehicleTrailColor } from "./utils/vehicleStyle";
@@ -63,6 +64,10 @@ const BEHAVIOR_COMMANDS_CLEARING_WAYPOINT = new Set(["trajectory", "search_grid"
 const DEMO_MODE = import.meta.env.VITE_STATIC_DEMO === "true" || window.location.pathname.startsWith("/demo") || window.location.search.includes("demo=true");
 /** View-only mode: live data but commands blocked for real (non-sim) vehicles. */
 const VIEW_MODE = !DEMO_MODE && (window.location.pathname.startsWith("/view") || window.location.search.includes("view=true"));
+/** Standalone Fleet Status / Fleet Manager endpoint (/fleet or /fleet-status or ?fleet=true). */
+const FLEET_MODE =
+  window.location.pathname.startsWith("/fleet") ||
+  new URLSearchParams(window.location.search).has("fleet");
 /** Returns true if a vehicle ID belongs to a docker-spawned sim vehicle. */
 function isSimVehicle(vehicleId: string): boolean {
   return vehicleId.startsWith("sim-");
@@ -383,9 +388,12 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         }
         spokenConnectionStatesRef.current[disconnectedId] = false;
         setVehicles((current) => {
-          const next = { ...current };
-          delete next[disconnectedId];
-          return next;
+          const existing = current[disconnectedId];
+          if (!existing) return current;
+          return {
+            ...current,
+            [disconnectedId]: { ...existing, connected: false },
+          };
         });
         setSitlBridges((current) => {
           const next = { ...current };
@@ -905,6 +913,34 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       setInfluxDeletePending(false);
     }
   };
+
+  if (FLEET_MODE) {
+    return (
+      <div className="app">
+        <FleetStatusPage
+          vehicles={vehicles}
+          serverConnected={connected}
+          brandLogoUrl={BRAND_LOGO_URL}
+          onOpenStream={(vehicleId) => setStreamVehicleId(vehicleId)}
+        />
+        {streamVehicleId && (
+          <VideoViewer
+            vehicleId={streamVehicleId}
+            streams={
+              vehicles[streamVehicleId]?.video?.streams ??
+              (vehicles[streamVehicleId]?.video?.playback_url
+                ? [{ label: "Camera", url: vehicles[streamVehicleId]!.video!.playback_url! }]
+                : [{
+                    label: "Default Stream",
+                    url: `http://192.168.0.126:8889/${streamVehicleId}/whep`,
+                  }])
+            }
+            onClose={() => setStreamVehicleId(null)}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="app" onClick={() => mapActionMenu && setMapActionMenu(null)}>

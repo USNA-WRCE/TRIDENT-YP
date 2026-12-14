@@ -86,6 +86,7 @@ INFLUX_ORG = os.getenv("INFLUX_ORG", "yp")
 INFLUX_BUCKET = os.getenv("INFLUX_BUCKET", "telemetry")
 INFLUX_TOKEN = os.getenv("INFLUX_TOKEN", "yp-dev-token")
 VEHICLE_TTL_SECONDS = float(os.getenv("VEHICLE_TTL_SECONDS", "30"))
+VEHICLE_RETENTION_SECONDS = float(os.getenv("VEHICLE_RETENTION_SECONDS", "300"))
 MAX_VEHICLE_CLOCK_SKEW_S = float(os.getenv("MAX_VEHICLE_CLOCK_SKEW_S", "30"))
 HISTORY_MAX_POINTS = int(os.getenv("HISTORY_MAX_POINTS", "5000"))
 MESSAGE_RETENTION_SECONDS = float(os.getenv("MESSAGE_RETENTION_SECONDS", str(10 * 60)))
@@ -198,6 +199,7 @@ shared_ship_relative_plans: dict[str, dict[str, Any]] = {}
 # SITL MAVLink bridge state
 sitl_bridges: dict[str, asyncio.Task[None]] = {}  # vehicle_id -> running asyncio task
 sitl_bridge_info: dict[str, dict[str, Any]] = {}  # vehicle_id -> status/metadata
+_vehicle_expiry_handles: dict[str, asyncio.TimerHandle] = {}  # vehicle_id -> scheduled removal after disconnect
 _simulated_vehicle_ids: set[str] = set()  # ids of vehicles that self-identify as websocket simulators
 _rtb_follow_tasks: dict[str, asyncio.Task[None]] = {} # vehicle_id -> placeholder for running return to boat (RTB) and follow boat task
 _rtb_follow_state: dict[str, bool] = {} # vehicle_id -> True once RTB-follow is issuing velocity-based station-keeping (not still maneuvering into position)
@@ -547,6 +549,9 @@ async def startup() -> None:
 @app.on_event("shutdown")
 async def shutdown() -> None:
     """Cancel background tasks and close external clients on server shutdown."""
+    for handle in list(_vehicle_expiry_handles.values()):
+        handle.cancel()
+    _vehicle_expiry_handles.clear()
     tasks = [
         task for task in (
             rtcm_task, rtcm_watchdog_task, cleanup_task, deconfliction_task,
@@ -648,6 +653,48 @@ async def connect_sitl(payload: dict[str, Any] = Body(default={}), authorization
     return JSONResponse({"ok": True, "vehicle_id": vehicle_id, "url": mavlink_url, "camera_host": camera_host})
 
 
+def _cancel_vehicle_expiry(vehicle_id: str) -> None:
+    """Cancel any pending retention-expiry timer for a vehicle."""
+    handle = _vehicle_expiry_handles.pop(vehicle_id, None)
+    if handle is not None:
+        handle.cancel()
+
+
+async def _expire_disconnected_vehicle(vehicle_id: str) -> None:
+    """Drop a disconnected vehicle from memory once its retention window expires."""
+    _vehicle_expiry_handles.pop(vehicle_id, None)
+    if vehicle_id in vehicle_queues:
+        return
+    async with state_lock:
+        vehicle = vehicles.get(vehicle_id)
+        if not vehicle or vehicle.get("connected"):
+            return
+        vehicles.pop(vehicle_id, None)
+    await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
+
+
+async def _mark_vehicle_disconnected(vehicle_id: str) -> None:
+    """Mark a vehicle as disconnected, broadcast the state change, and schedule expiry after VEHICLE_RETENTION_SECONDS."""
+    _cancel_vehicle_expiry(vehicle_id)
+    slim_snapshot: Optional[dict[str, Any]] = None
+    async with state_lock:
+        vehicle = vehicles.get(vehicle_id)
+        if vehicle is not None:
+            vehicle["connected"] = False
+            vehicle_snapshot = public_vehicle(vehicle)
+            slim_snapshot = {k: v for k, v in vehicle_snapshot.items() if k != "history"}
+    if slim_snapshot is not None:
+        await broadcast_ui({"op": "vehicle_update", "vehicle": slim_snapshot})
+        if VEHICLE_RETENTION_SECONDS <= 0:
+            await _expire_disconnected_vehicle(vehicle_id)
+        else:
+            loop = asyncio.get_running_loop()
+            _vehicle_expiry_handles[vehicle_id] = loop.call_later(
+                VEHICLE_RETENTION_SECONDS,
+                lambda vid=vehicle_id: loop.create_task(_expire_disconnected_vehicle(vid)),
+            )
+
+
 async def _cleanup_disconnected_vehicle_state(vehicle_id: str) -> None:
     """Stop active server guidance tasks and clear per-vehicle overlays/tracking on disconnect."""
     await _stop_rtb_follow(vehicle_id)
@@ -695,6 +742,7 @@ async def disconnect_sitl(vehicle_id: str, authorization: Optional[str] = Header
         sitl_bridges.pop(vehicle_id, None)
         sitl_bridge_info.pop(vehicle_id, None)
         vehicle_queues.pop(vehicle_id, None)
+        _cancel_vehicle_expiry(vehicle_id)
         async with state_lock:
             vehicles.pop(vehicle_id, None)
         await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
@@ -1156,10 +1204,7 @@ async def _run_mavlink_bridge(
                 info["status"] = "disconnected"
                 if sitl_bridge_info.get(vehicle_id) is info:
                     await broadcast_ui({"op": "sitl_bridge_update", "bridge": dict(info)})
-            async with state_lock:
-                removed_vehicle = vehicles.pop(vehicle_id, None)
-            if removed_vehicle is not None:
-                await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
+            await _mark_vehicle_disconnected(vehicle_id)
             await _cleanup_disconnected_vehicle_state(vehicle_id)
 
 
@@ -2396,6 +2441,7 @@ async def trigger_mob(payload: dict[str, Any] = Body(default={}), authorization:
 async def vehicle_ws(websocket: WebSocket, vehicle_id: str) -> None:
     """Bridge a single vehicle's telemetry (inbound) and command queue (outbound) over a WebSocket."""
     await websocket.accept()
+    _cancel_vehicle_expiry(vehicle_id)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     vehicle_queues[vehicle_id] = queue
 
@@ -2425,9 +2471,7 @@ async def vehicle_ws(websocket: WebSocket, vehicle_id: str) -> None:
         if vehicle_queues.get(vehicle_id) is queue:
             vehicle_queues.pop(vehicle_id, None)
             _simulated_vehicle_ids.discard(vehicle_id)
-            async with state_lock:
-                vehicles.pop(vehicle_id, None)
-            await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
+            await _mark_vehicle_disconnected(vehicle_id)
             await _cleanup_disconnected_vehicle_state(vehicle_id)
 
 
@@ -3010,6 +3054,7 @@ async def ingest_vehicle_message(payload: dict[str, Any]) -> None:
 
     update: dict[str, Any] = {**payload, "vehicle_id": vehicle_id, "vehicle_type": vehicle_type, "stamp": now}
     mission_completed = False
+    _cancel_vehicle_expiry(vehicle_id)
 
     async with state_lock:
         vehicle = vehicles.setdefault(
