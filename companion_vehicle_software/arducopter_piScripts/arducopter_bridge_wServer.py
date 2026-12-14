@@ -809,6 +809,7 @@ async def telemetry_loop(current_config: dict) -> None:
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, int(1e6 / 2), 0, 0, 0, 0, 0)
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, int(1e6 / 2), 0, 0, 0, 0, 0)
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, int(1e6 / 2), 0, 0, 0, 0, 0)
+        master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, int(1e6 / 10), 0, 0, 0, 0, 0)
 
         # Non-blocking WebSocket state variables
         ws_last_connect_attempt = 0.0
@@ -909,6 +910,7 @@ async def telemetry_loop(current_config: dict) -> None:
                 break
 
             telemetry_sample = None
+            attitude_updated = False
             # Drain the buffer each tick so HEARTBEAT isn't stuck behind a backlog.
             msgs = []
             while not mission_busy and len(msgs) < 50:
@@ -954,6 +956,7 @@ async def telemetry_loop(current_config: dict) -> None:
                 elif msg_type == "ATTITUDE":
                     _attitude_deg["roll"] = math.degrees(msg.roll)
                     _attitude_deg["pitch"] = math.degrees(msg.pitch)
+                    attitude_updated = True
 
             if not msgs:
                 telemetry_sample = _snapshot_sar_telemetry()
@@ -962,10 +965,21 @@ async def telemetry_loop(current_config: dict) -> None:
             # --- 4. Send WebSocket Telemetry ---
             if ws is not None:
                 try:
+                    position_sent = False
                     if telemetry_sample is not None and (now - last_send_time) >= (1.0 / send_hz):
                         lat, lon, alt, heading = telemetry_sample
                         await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state)))
                         last_send_time = now
+                        position_sent = True
+
+                    if attitude_updated and not position_sent:
+                        await ws.send(json.dumps(build_telemetry(
+                            vehicle_id,
+                            VEHICLE_TYPE,
+                            autopilot="ardupilot",
+                            roll=_attitude_deg["roll"],
+                            pitch=_attitude_deg["pitch"],
+                        )))
 
                     if now - last_video_send_time >= 60.0:
                         await ws.send(json.dumps(create_video_stream_message(vehicle_id, WEBRTC_IP)))
