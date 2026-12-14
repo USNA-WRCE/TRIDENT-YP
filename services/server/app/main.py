@@ -637,10 +637,43 @@ async def connect_sitl(payload: dict[str, Any] = Body(default={}), authorization
     existing_task = sitl_bridges.get(vehicle_id)
     if existing_task and not existing_task.done():
         return JSONResponse({"error": f"A bridge for '{vehicle_id}' is already running"}, status_code=409)
+    if existing_task:
+        try:
+            await existing_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     task = asyncio.create_task(_run_mavlink_bridge(vehicle_id, mavlink_url, camera_host=camera_host))
     sitl_bridges[vehicle_id] = task
     return JSONResponse({"ok": True, "vehicle_id": vehicle_id, "url": mavlink_url, "camera_host": camera_host})
+
+
+async def _cleanup_disconnected_vehicle_state(vehicle_id: str) -> None:
+    """Stop active server guidance tasks and clear per-vehicle overlays/tracking on disconnect."""
+    await _stop_rtb_follow(vehicle_id)
+    await _stop_land_on_boat(vehicle_id)
+    await _stop_follow_vehicle(vehicle_id)
+
+    _sitl_follow_guided_requests.pop(vehicle_id, None)
+    _sitl_guided_forced.pop(vehicle_id, None)
+    _sitl_landed_state.pop(vehicle_id, None)
+    _sitl_land_controllers.pop(vehicle_id, None)
+    _sitl_vehicle_pos.pop(vehicle_id, None)
+    with _sitl_nav_lock:
+        _sitl_nav_states.pop(vehicle_id, None)
+    with _sitl_behavior_lock:
+        _sitl_behavior.pop(vehicle_id, None)
+        _sitl_behavior_versions.pop(vehicle_id, None)
+
+    async with _deconfliction_lock:
+        deconfliction_engine.clear_vehicle_state(vehicle_id)
+
+    shared_mission_completion_targets.pop(vehicle_id, None)
+    shared_waypoints.pop(vehicle_id, None)
+    shared_sar_patterns.pop(vehicle_id, None)
+    shared_mission_plans.pop(vehicle_id, None)
+    if shared_ship_relative_plans.pop(vehicle_id, None) is not None:
+        await broadcast_ui({"op": "ship_relative_plan_cleared", "vehicle_id": vehicle_id})
 
 
 @app.delete("/api/sitl/{vehicle_id}")
@@ -654,15 +687,19 @@ async def disconnect_sitl(vehicle_id: str, authorization: Optional[str] = Header
     if not task:
         return JSONResponse({"error": "Bridge not found"}, status_code=404)
     task.cancel()
-    sitl_bridges.pop(vehicle_id, None)
-    sitl_bridge_info.pop(vehicle_id, None)
-    vehicle_queues.pop(vehicle_id, None)
-    async with state_lock:
-        vehicles.pop(vehicle_id, None)
-    await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
-    if shared_ship_relative_plans.pop(vehicle_id, None) is not None:
-        await broadcast_ui({"op": "ship_relative_plan_cleared", "vehicle_id": vehicle_id})
-    await broadcast_ui({"op": "sitl_bridge_removed", "vehicle_id": vehicle_id})
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+    if sitl_bridges.get(vehicle_id) is task:
+        sitl_bridges.pop(vehicle_id, None)
+        sitl_bridge_info.pop(vehicle_id, None)
+        vehicle_queues.pop(vehicle_id, None)
+        async with state_lock:
+            vehicles.pop(vehicle_id, None)
+        await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
+        await _cleanup_disconnected_vehicle_state(vehicle_id)
+        await broadcast_ui({"op": "sitl_bridge_removed", "vehicle_id": vehicle_id})
     return JSONResponse({"ok": True})
 
 
@@ -737,7 +774,10 @@ async def _run_mavlink_bridge(
     await broadcast_ui({"op": "sitl_bridge_update", "bridge": dict(info)})
 
     master = None
+    connect_fut: Optional[asyncio.Future[Any]] = None
+    io_thread: Optional[threading.Thread] = None
     _stop = threading.Event()
+    _sar_stop_event = threading.Event()
     _inbound: _stdlib_queue.Queue[tuple[str, Any, float]] = _stdlib_queue.Queue(maxsize=500)
     _outbound: _stdlib_queue.Queue[dict[str, Any]] = _stdlib_queue.Queue(maxsize=100)
 
@@ -746,12 +786,30 @@ async def _run_mavlink_bridge(
 
         def _connect_blocking():
             m = _mavutil.mavlink_connection(mavlink_url, source_system=255)
-            m.wait_heartbeat(timeout=30)
-            return m
+            try:
+                deadline = time.monotonic() + 30.0
+                while not _stop.is_set() and time.monotonic() < deadline:
+                    hb_msg = m.wait_heartbeat(timeout=min(0.5, max(0.05, deadline - time.monotonic())))
+                    if hb_msg is not None:
+                        if _stop.is_set():
+                            try:
+                                m.close()
+                            except Exception:
+                                pass
+                        return m
+                raise TimeoutError("Timed out waiting for MAVLink heartbeat")
+            except BaseException:
+                try:
+                    m.close()
+                except Exception:
+                    pass
+                raise
 
+        connect_fut = asyncio.ensure_future(asyncio.to_thread(_connect_blocking))
         try:
-            master = await asyncio.wait_for(asyncio.to_thread(_connect_blocking), timeout=35.0)
+            master = await asyncio.wait_for(asyncio.shield(connect_fut), timeout=35.0)
         except (asyncio.TimeoutError, Exception) as exc:
+            _stop.set()
             info["status"] = "error"
             info["error"] = f"Connection failed: {exc}"
             print(f"[SITL] {vehicle_id}: {info['error']}")
@@ -934,7 +992,6 @@ async def _run_mavlink_bridge(
         # connection for mission upload/arm/start.  The IO thread checks this
         # before calling recv_match so the two never race on ACK messages.
         _sar_active = threading.Event()
-        _sar_stop_event = threading.Event()
         _link_lost = threading.Event()
         io_thread = threading.Thread(target=_io_thread, args=(master,), daemon=True)
         io_thread.start()
@@ -1080,18 +1137,30 @@ async def _run_mavlink_bridge(
         if camera_probe_task is not None:
             camera_probe_task.cancel()
         _stop.set()
+        _sar_stop_event.set()
+        if connect_fut is not None and not connect_fut.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(connect_fut), timeout=1.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+        if io_thread is not None and io_thread.is_alive():
+            await asyncio.to_thread(io_thread.join, 1.0)
         if master is not None:
-            master.close()       
-        vehicle_queues.pop(vehicle_id, None)
-        if info.get("status") == "connected":
-            info["status"] = "disconnected"
-            await broadcast_ui({"op": "sitl_bridge_update", "bridge": dict(info)})
-        async with state_lock:
-            removed_vehicle = vehicles.pop(vehicle_id, None)
-        if removed_vehicle is not None:
-            await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
-        if shared_ship_relative_plans.pop(vehicle_id, None) is not None:
-            await broadcast_ui({"op": "ship_relative_plan_cleared", "vehicle_id": vehicle_id})
+            try:
+                master.close()
+            except Exception:
+                pass
+        if vehicle_queues.get(vehicle_id) is cmd_queue:
+            vehicle_queues.pop(vehicle_id, None)
+            if info.get("status") == "connected":
+                info["status"] = "disconnected"
+                if sitl_bridge_info.get(vehicle_id) is info:
+                    await broadcast_ui({"op": "sitl_bridge_update", "bridge": dict(info)})
+            async with state_lock:
+                removed_vehicle = vehicles.pop(vehicle_id, None)
+            if removed_vehicle is not None:
+                await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
+            await _cleanup_disconnected_vehicle_state(vehicle_id)
 
 
 def _execute_sar_command(
@@ -2359,8 +2428,7 @@ async def vehicle_ws(websocket: WebSocket, vehicle_id: str) -> None:
             async with state_lock:
                 vehicles.pop(vehicle_id, None)
             await broadcast_ui({"op": "vehicle_removed", "vehicle_id": vehicle_id})
-            if shared_ship_relative_plans.pop(vehicle_id, None) is not None:
-                await broadcast_ui({"op": "ship_relative_plan_cleared", "vehicle_id": vehicle_id})
+            await _cleanup_disconnected_vehicle_state(vehicle_id)
 
 
 @app.websocket("/ws/ui")

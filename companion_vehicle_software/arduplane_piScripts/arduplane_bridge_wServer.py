@@ -1211,7 +1211,10 @@ async def telemetry_loop(cfg: dict) -> None:
                 print(f"[WARN] WebSocket session ended: {exc}")
                 await asyncio.sleep(3.0)
     finally:
+        _sar_stop_event.set()
+        _stop_ship_relative_mission()
         ship_task.cancel()
+        await asyncio.gather(ship_task, return_exceptions=True)
         system_status.update({"ws_connected": False, "ws_status": "Disconnected"})
         with _mav_lock:
             _mav_master = None

@@ -340,6 +340,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         setSitlBridges((current) => { const next = { ...current }; delete next[removedId]; return next; });
         setRtbFollowState((current) => { const next = { ...current }; delete next[removedId]; return next; });
         setWaypointMarkers((current) => { const next = { ...current }; delete next[removedId]; return next; });
+        setSarPatterns((current) => { const next = { ...current }; delete next[removedId]; return next; });
+        setMissionPlans((current) => { const next = { ...current }; delete next[removedId]; return next; });
+        setShipRelativePlans((current) => { const next = { ...current }; delete next[removedId]; return next; });
       }
       if (payload.op === "sar_pattern") {
         setSarPatterns((current) => ({ ...current, [payload.vehicle_id as string]: { patternType: payload.pattern_type as string, waypoints: payload.waypoints as [number, number][] } }));

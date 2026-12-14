@@ -400,6 +400,55 @@ class VehicleConnectionCleanupTests(unittest.IsolatedAsyncioTestCase):
             await main.shutdown()
         self.assertTrue(all(task.done() for task in tasks))
 
+    async def test_disconnect_sitl_awaits_cleanup_and_closes_connecting_master(self):
+        created_masters = []
+
+        def make_master(url, source_system=255):
+            m = MagicMock()
+            def wait_hb(timeout=0.5):
+                time.sleep(0.01)
+                return None
+            m.wait_heartbeat.side_effect = wait_hb
+            created_masters.append(m)
+            return m
+
+        mavlink = SimpleNamespace(
+            MAV_DATA_STREAM_POSITION=6,
+            MAV_DATA_STREAM_EXTRA1=10,
+            MAV_CMD_SET_MESSAGE_INTERVAL=511,
+            MAVLINK_MSG_ID_EXTENDED_SYS_STATE=245,
+            MAVLINK_MSG_ID_GPS_RAW_INT=24,
+            MAVLINK_MSG_ID_GPS2_RAW=124,
+            MAVLINK_MSG_ID_ATTITUDE=30,
+        )
+        fake_mavutil = SimpleNamespace(mavlink_connection=make_master, mavlink=mavlink)
+
+        with patch.object(main, "_mavutil", fake_mavutil), patch.object(
+            main, "require_permission", return_value=None,
+        ), patch.object(main, "broadcast_ui", AsyncMock()), patch.dict(
+            main.sitl_bridges, {}, clear=True,
+        ), patch.dict(main.sitl_bridge_info, {}, clear=True), patch.dict(
+            main.vehicle_queues, {}, clear=True,
+        ), patch.dict(main.vehicles, {}, clear=True):
+            connect_res = await main.connect_sitl({"url": "udpin:0.0.0.0:14551", "vehicle_id": "test-uav"})
+            self.assertEqual(connect_res.status_code, 200)
+            while not created_masters:
+                await asyncio.sleep(0.01)
+
+            disconnect_res = await main.disconnect_sitl("test-uav")
+            self.assertEqual(disconnect_res.status_code, 200)
+            self.assertTrue(created_masters[0].close.called)
+            self.assertNotIn("test-uav", main.sitl_bridges)
+            self.assertNotIn("test-uav", main.vehicle_queues)
+
+            # Immediate reconnect with the same vehicle_id should keep its queue intact
+            reconnect_res = await main.connect_sitl({"url": "udpin:0.0.0.0:14551", "vehicle_id": "test-uav"})
+            self.assertEqual(reconnect_res.status_code, 200)
+            await asyncio.sleep(0.05)
+            self.assertIn("test-uav", main.vehicle_queues)
+            await main.disconnect_sitl("test-uav")
+            self.assertTrue(created_masters[1].close.called)
+
 
 class RTCMFragmentTests(unittest.IsolatedAsyncioTestCase):
     def test_fragment_flags_and_data_reconstruct_original_frame(self):

@@ -382,20 +382,34 @@ class Bridge:
 
                         for t in pending:
                             t.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        for t in done:
+                            if t is not reconnect_waiter and not t.cancelled():
+                                exc = t.exception()
+                                if exc is not None:
+                                    raise exc
 
                         if reconnect_event.is_set():
                             print("[BRIDGE] Settings changed via web UI. Restarting bridge connections...")
                             break
 
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 print(f"[WARN] Bridge connection error: {exc}")
+                await asyncio.sleep(2.0)
+            finally:
+                self.stream_stop_event.set()
+                if self.streaming_task:
+                    self.streaming_task.cancel()
+                    await asyncio.gather(self.streaming_task, return_exceptions=True)
+                    self.streaming_task = None
                 system_status["ros_connected"] = False
                 system_status["ros_status"] = "Disconnected"
                 system_status["ws_connected"] = False
                 system_status["ws_status"] = "Disconnected"
                 self.ros_ws = None
                 self.vehicle_ws = None
-                await asyncio.sleep(2.0)
 
     async def setup_rosbridge(self) -> None:
         await self.ros_send({"op": "advertise", "topic": SETPOINT_TOPIC, "type": SETPOINT_TYPE})

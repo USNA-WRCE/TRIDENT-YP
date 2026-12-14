@@ -1051,6 +1051,7 @@ async def telemetry_loop(current_config: dict) -> None:
     system_status["cube_connected"] = False
 
     ws = None
+    master = None
     try:
         master = mavutil.mavlink_connection(mavlink_url, baud=mavlink_baud)
         
@@ -1261,9 +1262,16 @@ async def telemetry_loop(current_config: dict) -> None:
         system_status["ws_connected"] = False
         system_status["ws_status"] = "Disconnected"
     finally:
+        _sar_stop_event.set()
+        _stop_ship_relative_mission()
         if ws is not None:
             try:
                 await ws.close()
+            except Exception:
+                pass
+        if master is not None:
+            try:
+                master.close()
             except Exception:
                 pass
 
@@ -1286,6 +1294,7 @@ async def main():
         print("Settings updated via web UI! Terminating connections to reconnect...")
         telemetry_task.cancel()
         ship_task.cancel()
+        await asyncio.gather(telemetry_task, ship_task, return_exceptions=True)
 
 if __name__ == "__main__":
     try:

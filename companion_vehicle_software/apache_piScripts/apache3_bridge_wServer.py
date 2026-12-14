@@ -1147,6 +1147,7 @@ async def telemetry_loop(current_config: dict) -> None:
     system_status["cube_connected"] = False
 
     ws = None
+    master = None
     try:
         master = mavutil.mavlink_connection(mavlink_url)
         with mav_master_lock:
@@ -1469,10 +1470,19 @@ async def telemetry_loop(current_config: dict) -> None:
         system_status["ws_status"] = "Disconnected"
         traceback.print_exc()
     finally:
+        _sar_stop_event.set()
         await _stop_active_controller()
         if ws is not None:
             try:
                 await ws.close()
+            except Exception:
+                pass
+        with mav_master_lock:
+            if mav_master is master:
+                mav_master = None
+        if master is not None:
+            try:
+                master.close()
             except Exception:
                 pass
 

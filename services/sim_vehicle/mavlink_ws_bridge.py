@@ -174,6 +174,11 @@ async def telemetry_loop():
 
         print("\n[TRACEBACK]")
         traceback.print_exc()
+    finally:
+        try:
+            master.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

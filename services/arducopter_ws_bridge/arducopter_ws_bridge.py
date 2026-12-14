@@ -729,6 +729,13 @@ async def telemetry_loop() -> None:
         print("\n[ERROR] Websocket connection failed!")
         print(str(exc))
         traceback.print_exc()
+    finally:
+        _sar_stop_event.set()
+        _stop_ship_relative_mission()
+        try:
+            master.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

@@ -578,20 +578,25 @@ async def run_bridge(args: argparse.Namespace) -> None:
 
     print(f"[INFO] using serial port {serial_port} at {args.baud} baud")
     master = await asyncio.to_thread(build_mavlink_connection, serial_port, args.baud)
+    try:
+        print("[INFO] waiting for MAVLink heartbeat...")
+        await asyncio.to_thread(master.wait_heartbeat, args.heartbeat_timeout)
+        print(f"[INFO] heartbeat received from system {master.target_system}.{master.target_component}")
 
-    print("[INFO] waiting for MAVLink heartbeat...")
-    await asyncio.to_thread(master.wait_heartbeat, args.heartbeat_timeout)
-    print(f"[INFO] heartbeat received from system {master.target_system}.{master.target_component}")
+        websocket_url = args.server_ws_url.rstrip("/") + "/" + args.vehicle_id
+        print(f"[INFO] connecting to server websocket: {websocket_url}")
 
-    websocket_url = args.server_ws_url.rstrip("/") + "/" + args.vehicle_id
-    print(f"[INFO] connecting to server websocket: {websocket_url}")
-
-    async with websockets.connect(websocket_url, ping_interval=10, ping_timeout=10) as ws:
-        print("[INFO] websocket connected")
-        await asyncio.gather(
-            read_mavlink_telemetry(ws, master, args.vehicle_id),
-            handle_server_messages(ws, master, args.vehicle_id),
-        )
+        async with websockets.connect(websocket_url, ping_interval=10, ping_timeout=10) as ws:
+            print("[INFO] websocket connected")
+            await asyncio.gather(
+                read_mavlink_telemetry(ws, master, args.vehicle_id),
+                handle_server_messages(ws, master, args.vehicle_id),
+            )
+    finally:
+        try:
+            master.close()
+        except Exception:
+            pass
 
 
 def parse_args() -> argparse.Namespace:

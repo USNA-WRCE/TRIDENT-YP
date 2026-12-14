@@ -780,6 +780,7 @@ async def telemetry_loop(current_config: dict) -> None:
     system_status["cube_connected"] = False
 
     ws = None  # declared here so the finally block can always close it
+    master = None
     try:
         master = mavutil.mavlink_connection(mavlink_url, baud=mavlink_baud)
         
@@ -986,10 +987,17 @@ async def telemetry_loop(current_config: dict) -> None:
         system_status["ws_status"] = "Disconnected"
         traceback.print_exc()
     finally:
-        # Guarantee the socket is released on break, exception, or task cancellation.
+        _sar_stop_event.set()
+        _stop_ship_relative_mission()
+        # Guarantee the sockets are released on break, exception, or task cancellation.
         if ws is not None:
             try:
                 await ws.close()
+            except Exception:
+                pass
+        if master is not None:
+            try:
+                master.close()
             except Exception:
                 pass
 
