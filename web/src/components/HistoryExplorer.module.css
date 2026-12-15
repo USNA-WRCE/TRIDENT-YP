@@ -1,7 +1,7 @@
 .explorer {
   position: absolute;
   z-index: 700;
-  inset: 132px 14px 14px;
+  inset: 88px 14px 14px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -124,7 +124,7 @@
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 760px) {
-  .explorer { inset: 124px 8px 8px; }
+  .explorer { inset: 88px 8px 8px; }
   .toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding: 9px; }
   .actions { align-items: end; }
   .retention { grid-column: 1 / 2; }

@@ -3,13 +3,11 @@ import {
   Activity,
   AlertTriangle,
   Camera,
-  Cable,
   Crosshair,
   EthernetPort,
   Grid3X3,
   Layers,
   Loader2,
-  MessageSquare,
   Radio,
   Route,
   Save,
@@ -154,9 +152,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [selected, setSelected] = useState<Vehicle | null>(null);
   const [trailSeconds, setTrailSeconds] = useState(45);
   const [showSettings, setShowSettings] = useState(false);
-  const [showFlightLogOptions, setShowFlightLogOptions] = useState(false);
-  const [showMessages, setShowMessages] = useState(false);
-  const [messagePanelWidth, setMessagePanelWidth] = usePersistentState("message-panel-width", 500);
   const [topicFilters, setTopicFilters] = useState<string[]>([]);
   const [messageLog, setMessageLog] = useState<StreamMessage[]>([]);
   const [mapBase, setMapBase] = usePersistentState<MapBase>("map-base", "satellite", (v): v is MapBase => v === "satellite" || v === "street");
@@ -203,7 +198,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [mobCorridorHalfWidthM, setMobCorridorHalfWidthM] = useState(50);
   const [mobTakeoffAltitudeM, setMobTakeoffAltitudeM] = useState(30);
   const [mobClimbSpeedMs, setMobClimbSpeedMs] = useState(8);
-  const [settingsTab, setSettingsTab] = useState<"display" | "mob" | "vessel" | "deconfliction" | "rtk">("display");
+  const [settingsTab, setSettingsTab] = useState<"display" | "mob" | "vessel" | "deconfliction" | "rtk" | "audio" | "connections" | "messages">("display");
   const [rtkSourceType, setRtkSourceType] = useState<"serial" | "tcp" | "udp" | "disabled">("serial");
   const [rtkHostOrPort, setRtkHostOrPort] = useState("/dev/ttyACM0");
   const [rtkNetworkPort, setRtkNetworkPort] = useState(9000);
@@ -233,7 +228,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   });
   const [deconflictionOrbitRadius, setDeconflictionOrbitRadius] = useState(50.0);
   const [deconflictionMaxPause, setDeconflictionMaxPause] = useState(300.0);
-  const [showSITL, setShowSITL] = useState(false);
   const [showCameras, setShowCameras] = useState(false);
   const [axisCameras, setAxisCameras] = useState<AxisCamera[]>([]);
   const [cameraDetections, setCameraDetections] = useState<Record<string, CameraDetectionUpdate>>({});
@@ -447,14 +441,8 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const demoSimsRef = useRef<DemoVehicle[]>([]);
   const localVehicleColorsRef = useRef<Record<string, string>>({});
   const settingsPanelRef = useRef<HTMLDivElement | null>(null);
-  const flightLogPanelRef = useRef<HTMLDivElement | null>(null);
-  const flightLogButtonRef = useRef<HTMLButtonElement | null>(null);
-  const sitlPanelRef = useRef<HTMLDivElement | null>(null);
-  const messageDrawerRef = useRef<HTMLDivElement | null>(null);
   const mapMenuRef = useRef<HTMLDivElement | null>(null);
   const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
-  const sitlButtonRef = useRef<HTMLButtonElement | null>(null);
-  const messagesButtonRef = useRef<HTMLButtonElement | null>(null);
   const mapMenuToggleRef = useRef<HTMLButtonElement | null>(null);
   
   const [activeTab, setActiveTab] = useState<"map" | "mission" | "planner" | "history">("map");
@@ -720,30 +708,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         }
       }
 
-      if (showFlightLogOptions) {
-        const insideFlightLogPanel = flightLogPanelRef.current?.contains(target) ?? false;
-        const onFlightLogButton = flightLogButtonRef.current?.contains(target) ?? false;
-        if (!insideFlightLogPanel && !onFlightLogButton) {
-          setShowFlightLogOptions(false);
-        }
-      }
-
-      if (showSITL) {
-        const insideSITLPanel = sitlPanelRef.current?.contains(target) ?? false;
-        const onSITLButton = sitlButtonRef.current?.contains(target) ?? false;
-        if (!insideSITLPanel && !onSITLButton) {
-          setShowSITL(false);
-        }
-      }
-
-      if (showMessages) {
-        const insideMessageDrawer = messageDrawerRef.current?.contains(target) ?? false;
-        const onMessagesButton = messagesButtonRef.current?.contains(target) ?? false;
-        if (!insideMessageDrawer && !onMessagesButton) {
-          setShowMessages(false);
-        }
-      }
-
       if (mapMenuExpanded) {
         const insideMapMenu = mapMenuRef.current?.contains(target) ?? false;
         const onMapMenuToggle = mapMenuToggleRef.current?.contains(target) ?? false;
@@ -755,7 +719,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
 
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [showSettings, showFlightLogOptions, showSITL, showMessages, mapMenuExpanded]);
+  }, [showSettings, mapMenuExpanded]);
 
   const vehicleList = useMemo(() => Object.values(vehicles).filter((vehicle) => vehicle.position), [vehicles]);
   const yp = selectYpVehicle(Object.values(vehicles), ypRoleVehicleId);
@@ -888,7 +852,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      setShowFlightLogOptions(false);
     } catch (error) {
       setFlightLogError(error instanceof Error ? error.message : "Flight log export failed");
     } finally {
@@ -1135,66 +1098,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           </div>
         </div>
         <div className="topbar-actions">
-          {!DEMO_MODE && currentUser.permissions.some((permission) => ["send_waypoint", "send_rtb", "search_grid", "arm_disarm"].includes(permission)) && (
-            <VoiceControl
-              canDispatch={socketConnected}
-              selectedLocation={voiceSelectedLocation}
-              onClearLocation={() => setVoiceSelectedLocation(null)}
-              onDispatch={(vehicleId, body) => socketConnected && command(vehicleId, body)}
-              onSpeak={spokenFeedback.speak}
-            />
-          )}
-          {!DEMO_MODE && (
-            <button
-              data-spoken-feedback-toggle
-              className={spokenFeedback.enabled ? "icon-button active" : "icon-button"}
-              type="button"
-              aria-label={spokenFeedback.enabled ? "Spoken feedback enabled" : "Enable spoken feedback"}
-              title={spokenFeedback.enabled ? "Spoken feedback enabled" : "Enable spoken feedback"}
-              onClick={() => void spokenFeedback.toggleEnabled()}
-            >
-              {spokenFeedback.enabled ? <Volume2 size={19} /> : <VolumeX size={19} />}
-            </button>
-          )}
-          {currentUser?.permissions.includes("manage_settings") && !VIEW_MODE && (
-            <div className="flight-log-control">
-              <button
-                ref={flightLogButtonRef}
-                className={showFlightLogOptions ? "icon-button active" : "icon-button"}
-                title="Save Flight Log"
-                aria-label="Save Flight Log"
-                onClick={() => { setShowFlightLogOptions((value) => !value); setShowSettings(false); setShowSITL(false); }}
-              >
-                <Save size={19} />
-              </button>
-              {showFlightLogOptions && (
-                <div className="flight-log-panel" ref={flightLogPanelRef}>
-                  <div className="panel-title">
-                    <Save size={17} />
-                    <strong>Save Flight Log</strong>
-                  </div>
-                  <label>
-                    Include previous
-                    <span>{flightLogHours} {flightLogHours === 1 ? "hour" : "hours"}</span>
-                  </label>
-                  <input
-                    aria-label="Flight log duration"
-                    min={1}
-                    max={24}
-                    step={1}
-                    type="range"
-                    value={flightLogHours}
-                    disabled={flightLogExporting}
-                    onChange={(event) => setFlightLogHours(Number(event.target.value))}
-                  />
-                  <button className="flight-log-save-action" disabled={flightLogExporting} onClick={() => void saveFlightLog()}>
-                    {flightLogExporting ? <Loader2 className="spin" size={16} /> : <Save size={16} />}
-                    {flightLogExporting ? "Saving..." : "Save log file"}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
           <button
             className={activeTab === "map" ? "icon-button active" : "icon-button"}
             title="Global Map"
@@ -1206,7 +1109,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           <button
             className={activeTab === "mission" ? "icon-button active" : "icon-button"}
             title="Mission Planner"
-            onClick={() => { setActiveTab("mission"); setShowSettings(false); setShowSITL(false); }}
+            onClick={() => { setActiveTab("mission"); setShowSettings(false); }}
           >
             <Route size={19} />
           </button>
@@ -1214,7 +1117,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           <button
             className={activeTab === "planner" ? "icon-button active" : "icon-button"}
             title="Local Waypoint Planner"
-            onClick={() => { setActiveTab("planner"); setShowSettings(false); setShowSITL(false); }}
+            onClick={() => { setActiveTab("planner"); setShowSettings(false); }}
             >
             <Crosshair size={19} />
           </button>
@@ -1223,26 +1126,16 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               className={activeTab === "history" ? "icon-button active" : "icon-button"}
               title="Historical Telemetry"
               aria-label="Historical Telemetry"
-              onClick={() => { setActiveTab("history"); setShowSettings(false); setShowSITL(false); setShowCameras(false); setShowFlightLogOptions(false); setSelected(null); }}
+              onClick={() => { setActiveTab("history"); setShowSettings(false); setShowCameras(false); setSelected(null); }}
             >
               <Activity size={19} />
-            </button>
-          )}
-          {!VIEW_MODE && !DEMO_MODE && (
-            <button
-              ref={sitlButtonRef}
-              className={showSITL ? "icon-button active" : "icon-button"}
-              title="Vehicle Connections"
-              onClick={() => { setShowSITL((v) => !v); setShowSettings(false); }}
-            >
-              <Cable size={19} />
             </button>
           )}
           {!DEMO_MODE && (
             <button
               className={showCameras ? "icon-button active" : "icon-button"}
               title="YP Cameras"
-              onClick={() => { setShowCameras((value) => !value); setShowSettings(false); setShowSITL(false); }}
+              onClick={() => { setShowCameras((value) => !value); setShowSettings(false); }}
             >
               <Camera size={19} />
             </button>
@@ -1251,12 +1144,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             ref={settingsButtonRef}
             className={showSettings ? "icon-button active" : "icon-button"}
             title="Settings"
-            onClick={() => { setShowSettings((value) => !value); setShowFlightLogOptions(false); setShowSITL(false); }}
+            onClick={() => setShowSettings((value) => !value)}
           >
             <Settings size={19} />
-          </button>
-          <button ref={messagesButtonRef} className="icon-button" title="Messages" onClick={() => setShowMessages((value) => !value)}>
-            <MessageSquare size={19} />
           </button>
           {!DEMO_MODE && currentUser && (
             <button
@@ -1275,32 +1165,6 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         {spokenFeedback.error && <div className="flight-log-error" role="alert">{spokenFeedback.error}</div>}
       </div>
 
-      {showSITL && !DEMO_MODE && (
-        <div ref={sitlPanelRef}>
-          <SITLPanel
-            bridges={sitlBridges}
-            onConnect={(url, vehicleId) =>
-              connectSITL(url, vehicleId || undefined)
-                .then((result) => {
-                  if (!result.ok) spokenFeedback.speak(`Vehicle connection failed. ${result.error ?? "Check the connection details."}`);
-                })
-                .catch((error: unknown) => spokenFeedback.speak(`Vehicle connection failed. ${error instanceof Error ? error.message : "Network error."}`))
-            }
-            onDisconnect={(vehicleId) =>
-              disconnectSITL(vehicleId)
-                .then(() =>
-                  setSitlBridges((current) => {
-                    const next = { ...current };
-                    delete next[vehicleId];
-                    return next;
-                  })
-                )
-                .catch((error: unknown) => spokenFeedback.speak(`Vehicle disconnect failed. ${error instanceof Error ? error.message : "Network error."}`))
-            }
-          />
-        </div>
-      )}
-
       {showCameras && !DEMO_MODE && <CameraPanel cameras={axisCameras} detections={cameraDetections} onClose={() => setShowCameras(false)} />}
 
       {showUserManagement && currentUser && (
@@ -1310,7 +1174,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       )}
 
       {showSettings && (
-        <div className="settings-panel" ref={settingsPanelRef}>
+        <div className={settingsTab === "messages" ? "settings-panel settings-panel-wide" : "settings-panel"} ref={settingsPanelRef}>
           <div className="panel-title">
             <Settings size={17} />
             <strong>Settings</strong>
@@ -1321,6 +1185,28 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               onClick={() => setSettingsTab("display")}
             >
               Display
+            </button>
+            {!DEMO_MODE && (
+              <button
+                className={settingsTab === "audio" ? "settings-tab active" : "settings-tab"}
+                onClick={() => setSettingsTab("audio")}
+              >
+                Audio
+              </button>
+            )}
+            {!VIEW_MODE && !DEMO_MODE && (
+              <button
+                className={settingsTab === "connections" ? "settings-tab active" : "settings-tab"}
+                onClick={() => setSettingsTab("connections")}
+              >
+                Connections
+              </button>
+            )}
+            <button
+              className={settingsTab === "messages" ? "settings-tab active" : "settings-tab"}
+              onClick={() => setSettingsTab("messages")}
+            >
+              Messages
             </button>
             <button
               className={settingsTab === "deconfliction" ? "settings-tab active" : "settings-tab"}
@@ -1384,6 +1270,32 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                     <option value="none">Dispatch without confirmation</option>
                   </select>
                 </label>
+              )}
+              {currentUser.permissions.includes("manage_settings") && !VIEW_MODE && (
+                <section className="settings-flight-log-section" aria-labelledby="flight-log-title">
+                  <div className="settings-section-heading">
+                    <Save size={16} />
+                    <strong id="flight-log-title">Save Flight Logs</strong>
+                  </div>
+                  <label>
+                    Include previous
+                    <span>{flightLogHours} {flightLogHours === 1 ? "hour" : "hours"}</span>
+                  </label>
+                  <input
+                    aria-label="Flight log duration"
+                    min={1}
+                    max={24}
+                    step={1}
+                    type="range"
+                    value={flightLogHours}
+                    disabled={flightLogExporting}
+                    onChange={(event) => setFlightLogHours(Number(event.target.value))}
+                  />
+                  <button className="flight-log-save-action" type="button" disabled={flightLogExporting} onClick={() => void saveFlightLog()}>
+                    {flightLogExporting ? <Loader2 className="spin" size={16} /> : <Save size={16} />}
+                    {flightLogExporting ? "Saving..." : "Save Flight Log"}
+                  </button>
+                </section>
               )}
               {currentUser.permissions.includes("manage_users") && (
                 <section className="settings-danger-zone" aria-labelledby="influx-delete-title">
@@ -1772,20 +1684,71 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
               <input min={0.5} max={20} step={0.5} type="range" value={mobClimbSpeedMs} onChange={(e) => setMobClimbSpeedMs(Number(e.target.value))} />
             </>
           )}
-        </div>
-      )}
-
-      {showMessages && (
-        <div ref={messageDrawerRef}>
-          <MessageDrawer
-            messages={messageLog}
-            filteredMessages={filteredMessages}
-            filters={topicFilters}
-            width={messagePanelWidth}
-            onClose={() => setShowMessages(false)}
-            onResize={setMessagePanelWidth}
-            onFiltersChange={setTopicFilters}
-          />
+          {settingsTab === "audio" && !DEMO_MODE && (
+            <div className="settings-audio-section">
+              <div className="settings-audio-row">
+                <div>
+                  <strong>Spoken feedback</strong>
+                  <p className="settings-hint">Speak telemetry alerts and command acknowledgements aloud.</p>
+                </div>
+                <button
+                  data-spoken-feedback-toggle
+                  className={spokenFeedback.enabled ? "icon-button active" : "icon-button"}
+                  type="button"
+                  aria-label={spokenFeedback.enabled ? "Spoken feedback enabled" : "Enable spoken feedback"}
+                  title={spokenFeedback.enabled ? "Spoken feedback enabled" : "Enable spoken feedback"}
+                  onClick={() => void spokenFeedback.toggleEnabled()}
+                >
+                  {spokenFeedback.enabled ? <Volume2 size={19} /> : <VolumeX size={19} />}
+                </button>
+              </div>
+              {currentUser.permissions.some((permission) => ["send_waypoint", "send_rtb", "search_grid", "arm_disarm"].includes(permission)) && (
+                <div className="settings-voice-section">
+                  <VoiceControl
+                    embedded
+                    canDispatch={socketConnected}
+                    selectedLocation={voiceSelectedLocation}
+                    onClearLocation={() => setVoiceSelectedLocation(null)}
+                    onDispatch={(vehicleId, body) => socketConnected && command(vehicleId, body)}
+                    onSpeak={spokenFeedback.speak}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+          {settingsTab === "connections" && !VIEW_MODE && !DEMO_MODE && (
+            <SITLPanel
+              embedded
+              bridges={sitlBridges}
+              onConnect={(url, vehicleId) =>
+                connectSITL(url, vehicleId || undefined)
+                  .then((result) => {
+                    if (!result.ok) spokenFeedback.speak(`Vehicle connection failed. ${result.error ?? "Check the connection details."}`);
+                  })
+                  .catch((error: unknown) => spokenFeedback.speak(`Vehicle connection failed. ${error instanceof Error ? error.message : "Network error."}`))
+              }
+              onDisconnect={(vehicleId) =>
+                disconnectSITL(vehicleId)
+                  .then(() =>
+                    setSitlBridges((current) => {
+                      const next = { ...current };
+                      delete next[vehicleId];
+                      return next;
+                    })
+                  )
+                  .catch((error: unknown) => spokenFeedback.speak(`Vehicle disconnect failed. ${error instanceof Error ? error.message : "Network error."}`))
+              }
+            />
+          )}
+          {settingsTab === "messages" && (
+            <MessageDrawer
+              embedded
+              messages={messageLog}
+              filteredMessages={filteredMessages}
+              filters={topicFilters}
+              onFiltersChange={setTopicFilters}
+            />
+          )}
         </div>
       )}
 

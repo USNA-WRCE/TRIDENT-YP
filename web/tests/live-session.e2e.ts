@@ -71,7 +71,9 @@ test("live session requires login, retains restricted permissions, and logs out"
   await page.getByRole("button", { name: "Sign In", exact: true }).click();
   await expect(page.getByTitle("Global Map", { exact: true })).toBeVisible();
   await expect(page.getByTitle("User Management", { exact: true })).toHaveCount(0);
-  await expect(page.getByTitle("Save Flight Log", { exact: true })).toHaveCount(0);
+  await page.getByTitle("Settings", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Save Flight Log", exact: true })).toHaveCount(0);
+  await page.getByTitle("Settings", { exact: true }).click();
   await expect.poll(() => station.sockets.length).toBeGreaterThan(0);
   await expect(page.locator(".leaflet-marker-pane img[alt=uav]")).toHaveCount(0);
 
@@ -88,8 +90,10 @@ test("live session retains admin permissions and returns to login when authentic
   const station = await mockLiveStation(page, ["manage_settings", "manage_users"], true);
   await page.goto("./");
   await expect(page.getByTitle("Global Map", { exact: true })).toBeVisible();
-  await expect(page.getByTitle("User Management", { exact: true })).toBeVisible();
-  await expect(page.getByTitle("Save Flight Log", { exact: true })).toBeVisible();
+  await expect(page.getByTitle("User & API Key Management", { exact: true }).or(page.getByTitle("User Management", { exact: true }))).toBeVisible();
+  await page.getByTitle("Settings", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Save Flight Log", exact: true })).toBeVisible();
+  await page.getByTitle("Settings", { exact: true }).click();
   await expect.poll(() => station.sockets.length).toBeGreaterThan(0);
 
   const socket = station.sockets[station.sockets.length - 1];

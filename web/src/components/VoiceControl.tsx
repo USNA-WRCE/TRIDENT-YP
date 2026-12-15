@@ -11,6 +11,7 @@ interface VoiceLocation {
 }
 
 interface VoiceControlProps {
+  embedded?: boolean;
   canDispatch: boolean;
   selectedLocation: VoiceLocation | null;
   onClearLocation: () => void;
@@ -18,7 +19,7 @@ interface VoiceControlProps {
   onSpeak: (text: string) => void;
 }
 
-export function VoiceControl({ canDispatch, selectedLocation, onClearLocation, onDispatch, onSpeak }: VoiceControlProps) {
+export function VoiceControl({ embedded = false, canDispatch, selectedLocation, onClearLocation, onDispatch, onSpeak }: VoiceControlProps) {
   const [open, setOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
@@ -132,6 +133,70 @@ export function VoiceControl({ canDispatch, selectedLocation, onClearLocation, o
     }
   };
 
+  const panelContent = (
+    <section className={embedded ? "voice-panel embedded" : "voice-panel"} aria-label="Voice command panel">
+      <header className="voice-panel-header">
+        <strong>Voice command</strong>
+        {!embedded && (
+          <button className="icon-button" type="button" aria-label="Close voice command" onClick={() => { stopRecording(); setOpen(false); }}>
+            <X size={17} />
+          </button>
+        )}
+      </header>
+      <div className="voice-location-row">
+        <span>{selectedLocation ? `Map point ${selectedLocation.latitude.toFixed(5)}, ${selectedLocation.longitude.toFixed(5)}` : "No map point selected"}</span>
+        {selectedLocation && <button type="button" className="text-action" onClick={onClearLocation}>Clear</button>}
+      </div>
+      <button
+        className={recording ? "voice-record-button recording" : "voice-record-button"}
+        type="button"
+        aria-label={recording ? "Release to interpret command" : "Hold to speak"}
+        title={recording ? "Release to interpret command" : "Hold to speak"}
+        disabled={!canRecord || processing}
+        onPointerDown={(event) => {
+          event.preventDefault();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          void startRecording();
+        }}
+        onPointerUp={stopRecording}
+        onPointerCancel={stopRecording}
+        onKeyDown={onKeyDown}
+        onKeyUp={(event) => {
+          if (event.key === " " || event.key === "Enter") {
+            event.preventDefault();
+            stopRecording();
+          }
+        }}
+      >
+        {processing ? <Loader2 className="spin" size={22} /> : recording ? <MicOff size={22} /> : <Mic size={22} />}
+      </button>
+      <div className="voice-status" aria-live="polite">
+        {recording ? "Listening" : processing ? "Interpreting" : preview ? "Review command" : "Ready"}
+      </div>
+      {!canRecord && !error && <div className="voice-error" role="status">{unavailableMessage}</div>}
+      {preview && (
+        <div className="voice-preview">
+          <strong>{preview.vehicle_id}</strong>
+          <p>{preview.summary}</p>
+          <div className="voice-preview-detail">{preview.command.type.replace(/_/g, " ")}</div>
+          <div className="voice-preview-actions">
+            <button className="voice-cancel-button" type="button" onClick={() => setPreview(null)}>
+              <X size={16} /> Cancel
+            </button>
+            <button className="voice-dispatch-button" type="button" onClick={() => dispatch(preview)}>
+              <Check size={16} /> Dispatch
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <div className="voice-error" role="alert">{error}</div>}
+    </section>
+  );
+
+  if (embedded) {
+    return panelContent;
+  }
+
   return (
     <div className="voice-control">
       <button
@@ -144,63 +209,7 @@ export function VoiceControl({ canDispatch, selectedLocation, onClearLocation, o
       >
         <Mic size={19} />
       </button>
-      {open && (
-        <section className="voice-panel" aria-label="Voice command panel">
-          <header className="voice-panel-header">
-            <strong>Voice command</strong>
-            <button className="icon-button" type="button" aria-label="Close voice command" onClick={() => { stopRecording(); setOpen(false); }}>
-              <X size={17} />
-            </button>
-          </header>
-          <div className="voice-location-row">
-            <span>{selectedLocation ? `Map point ${selectedLocation.latitude.toFixed(5)}, ${selectedLocation.longitude.toFixed(5)}` : "No map point selected"}</span>
-            {selectedLocation && <button type="button" className="text-action" onClick={onClearLocation}>Clear</button>}
-          </div>
-          <button
-            className={recording ? "voice-record-button recording" : "voice-record-button"}
-            type="button"
-            aria-label={recording ? "Release to interpret command" : "Hold to speak"}
-            title={recording ? "Release to interpret command" : "Hold to speak"}
-            disabled={!canRecord || processing}
-            onPointerDown={(event) => {
-              event.preventDefault();
-              event.currentTarget.setPointerCapture(event.pointerId);
-              void startRecording();
-            }}
-            onPointerUp={stopRecording}
-            onPointerCancel={stopRecording}
-            onKeyDown={onKeyDown}
-            onKeyUp={(event) => {
-              if (event.key === " " || event.key === "Enter") {
-                event.preventDefault();
-                stopRecording();
-              }
-            }}
-          >
-            {processing ? <Loader2 className="spin" size={22} /> : recording ? <MicOff size={22} /> : <Mic size={22} />}
-          </button>
-          <div className="voice-status" aria-live="polite">
-            {recording ? "Listening" : processing ? "Interpreting" : preview ? "Review command" : "Ready"}
-          </div>
-          {!canRecord && !error && <div className="voice-error" role="status">{unavailableMessage}</div>}
-          {preview && (
-            <div className="voice-preview">
-              <strong>{preview.vehicle_id}</strong>
-              <p>{preview.summary}</p>
-              <div className="voice-preview-detail">{preview.command.type.replace(/_/g, " ")}</div>
-              <div className="voice-preview-actions">
-                <button className="voice-cancel-button" type="button" onClick={() => setPreview(null)}>
-                  <X size={16} /> Cancel
-                </button>
-                <button className="voice-dispatch-button" type="button" onClick={() => dispatch(preview)}>
-                  <Check size={16} /> Dispatch
-                </button>
-              </div>
-            </div>
-          )}
-          {error && <div className="voice-error" role="alert">{error}</div>}
-        </section>
-      )}
+      {open && panelContent}
     </div>
   );
 }

@@ -236,7 +236,7 @@ export function MissionPlannerMode({
   const editing = waypoints.find((item) => item.id === editingId) ?? null;
 
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [panelPos, setPanelPos] = useState({ x: 16, y: 132 });
+  const [panelPos, setPanelPos] = useState({ x: 16, y: 88 });
   const clampPanelPos = (candidate: { x: number; y: number }) => {
     const padding = 8;
     const width = panelRef.current?.offsetWidth ?? 340;

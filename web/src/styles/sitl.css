@@ -20,6 +20,18 @@
   gap: 10px;
 }
 
+.sitl-panel.embedded {
+  position: static;
+  width: 100%;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
 .sitl-form {
   display: grid;
   gap: 6px;

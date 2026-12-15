@@ -1,4 +1,8 @@
 .drawer { position: absolute; z-index: 1100; top: 0; right: 0; display: flex; flex-direction: column; height: 100%; min-width: 360px; max-width: calc(100vw - 72px); border-left: 1px solid rgba(15, 23, 32, 0.16); background: #fff; box-shadow: -18px 0 46px rgba(15, 23, 32, 0.22); }
+.embeddedDrawer { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.embeddedHeader { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.embeddedHeader :global(.panel-title) { margin-bottom: 0; font-size: 14px; }
+.embeddedList { display: grid; align-content: start; gap: 8px; max-height: 420px; overflow: auto; padding: 2px; }
 .resizeHandle { position: absolute; top: 0; bottom: 0; left: -5px; width: 10px; cursor: col-resize; }
 .resizeHandle::after { position: absolute; top: 0; bottom: 0; left: 4px; width: 2px; content: ""; background: transparent; }
 .resizeHandle:hover::after { background: #2563eb; }

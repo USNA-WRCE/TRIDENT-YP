@@ -54,59 +54,53 @@
 
 .brand {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  width: min(341px, calc(100% - 436px));
+  width: auto;
+  max-width: min(360px, calc(100% - 340px));
   min-width: 240px;
-  height: 104px;
-  min-height: 104px;
-  max-height: 104px;
   overflow: visible;
   flex: 0 1 auto;
-  padding: 9px 13px 10px 4px;
+  padding: 5px 10px 6px 6px;
   border-radius: 8px;
 }
 
 .brand-logo {
-  width: 104px;
-  height: 84px;
+  width: 56px;
+  height: 52px;
   flex: 0 0 auto;
   object-fit: contain;
 }
 
 .brand-copy {
-  position: relative;
   display: grid;
-  height: 84px;
-  align-content: start;
+  gap: 4px;
+  align-content: center;
   min-width: 0;
 }
 
 .brand-copy strong {
   color: #10243f;
   display: block;
-  font-size: 15px;
-  line-height: 18px;
-  max-height: 18px;
+  font-size: 14px;
+  line-height: 17px;
+  max-height: 17px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .brand-statuses {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
   display: grid;
-  gap: 4px;
+  grid-template-columns: repeat(2, minmax(0, auto));
+  gap: 2px 10px;
 }
 
 .brand-status {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 12px;
+  gap: 5px;
+  font-size: 11px;
   font-weight: 800;
   white-space: nowrap;
 }
@@ -385,12 +379,60 @@
   z-index: 960;
   top: 72px;
   right: 16px;
-  width: min(300px, calc(100vw - 32px));
+  width: min(340px, calc(100vw - 32px));
   max-height: calc(100vh - 88px);
   overflow: auto;
   overscroll-behavior: contain;
   padding: 14px;
   border-radius: 8px;
+}
+
+.settings-panel.settings-panel-wide {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.settings-flight-log-section {
+  display: grid;
+  gap: 4px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.settings-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 4px;
+  color: #1e293b;
+  font-size: 13px;
+}
+
+.settings-audio-section {
+  display: grid;
+  gap: 12px;
+}
+
+.settings-audio-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-audio-row strong {
+  display: block;
+  color: #1e293b;
+  font-size: 13px;
+  margin-bottom: 2px;
+}
+
+.settings-audio-row .settings-hint {
+  margin: 0;
+}
+
+.settings-voice-section {
+  display: grid;
 }
 
 .flight-log-panel {
@@ -1369,7 +1411,7 @@
 .fit-control {
   position: absolute;
   z-index: 800;
-  top: 212px;
+  top: 168px;
   left: 8px;
 }
 
@@ -1920,17 +1962,17 @@
 }
 
 .leaflet-top.leaflet-left {
-  top: 128px;
+  top: 84px;
   left: 8px;
 }
 
 @media (max-width: 1100px) {
   .brand-copy {
-    gap: 2px;
+    gap: 3px;
   }
 
   .brand-copy strong {
-    font-size: 14px;
+    font-size: 13px;
     line-height: 16px;
     max-height: 16px;
     overflow: hidden;
@@ -1939,12 +1981,12 @@
   }
 
   .brand-statuses {
-    gap: 0;
+    gap: 2px 8px;
   }
 
   .brand-status {
     font-size: 11px;
-    line-height: 1;
+    line-height: 1.1;
   }
 }
 
@@ -1959,16 +2001,16 @@
   }
 
   .brand-logo {
-    width: 78px;
-    height: 64px;
+    width: 48px;
+    height: 44px;
   }
 
   .brand-copy strong {
-    font-size: 15px;
+    font-size: 13px;
   }
 
   .brand-statuses {
-    gap: 5px 8px;
+    gap: 2px 8px;
   }
 
   .settings-panel {
@@ -2007,43 +2049,40 @@
   }
 
   .topbar .brand {
-    width: min(341px, calc(100vw - 72px));
-    height: 104px;
-    min-height: 104px;
-    max-height: 104px;
+    width: auto;
+    max-width: min(340px, calc(100vw - 72px));
     min-width: 0;
-    max-width: 100%;
     overflow: visible;
     flex: 0 1 auto;
-    align-items: flex-start;
-    padding: 9px 13px 10px 4px;
+    align-items: center;
+    padding: 5px 10px 6px 6px;
   }
 
   .topbar .brand-logo {
-    width: 104px;
-    height: 84px;
+    width: 52px;
+    height: 48px;
   }
 
   .topbar .brand-copy {
     overflow: visible;
-    gap: 2px;
+    gap: 3px;
   }
 
   .topbar .brand-copy strong {
     overflow: hidden;
-    font-size: 14px;
+    font-size: 13px;
     line-height: 1.1;
     max-height: 2.2em;
     white-space: normal;
   }
 
   .topbar .brand-statuses {
-    gap: 0;
+    gap: 2px 8px;
   }
 
   .topbar .brand-status {
     font-size: 11px;
-    line-height: 1;
+    line-height: 1.1;
   }
 
   .topbar-actions {
@@ -2078,7 +2117,7 @@
   }
 
   .topbar .brand-copy strong {
-    font-size: 14px;
+    font-size: 13px;
     line-height: 16px;
     max-height: 16px;
     overflow: hidden;
@@ -2087,12 +2126,12 @@
   }
 
   .topbar .brand-statuses {
-    gap: 0;
+    gap: 2px 6px;
   }
 
   .topbar .brand-status {
     font-size: 11px;
-    line-height: 1;
+    line-height: 1.1;
   }
 }
 }

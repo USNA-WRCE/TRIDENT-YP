@@ -6,12 +6,13 @@ import type { SerialPortInfo, SITLBridge } from "../api";
 import { isAgentAvailable, startAgentRelay } from "../services/relayAgent";
 
 interface SITLPanelProps {
+  embedded?: boolean;
   bridges: Record<string, SITLBridge>;
   onConnect: (url: string, vehicleId: string) => void;
   onDisconnect: (vehicleId: string) => void;
 }
 
-export function SITLPanel({ bridges, onConnect: _onConnect, onDisconnect }: SITLPanelProps) {
+export function SITLPanel({ embedded = false, bridges, onConnect: _onConnect, onDisconnect }: SITLPanelProps) {
   const [tab, setTab] = useState<"network" | "radio">("network");
   const [url, setUrl] = useState("");
   const [netVehicleId, setNetVehicleId] = useState("");
@@ -106,8 +107,8 @@ export function SITLPanel({ bridges, onConnect: _onConnect, onDisconnect }: SITL
   const bridgeList = Object.values(bridges);
 
   return (
-    <div className="sitl-panel">
-      <div className="panel-title"><Cable size={17} /><strong>Connections</strong></div>
+    <div className={embedded ? "sitl-panel embedded" : "sitl-panel"}>
+      {!embedded && <div className="panel-title"><Cable size={17} /><strong>Connections</strong></div>}
       <div className="sitl-tabs">
         <button className={tab === "network" ? "sitl-tab active" : "sitl-tab"} onClick={() => setTab("network")}><Cable size={13} /> Network</button>
         <button className={tab === "radio" ? "sitl-tab active" : "sitl-tab"} onClick={() => setTab("radio")}><Radio size={13} /> RFD-900</button>

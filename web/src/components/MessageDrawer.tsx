@@ -15,16 +15,17 @@ export interface StreamMessage {
 }
 
 interface MessageDrawerProps {
+  embedded?: boolean;
   messages: StreamMessage[];
   filteredMessages: StreamMessage[];
   filters: string[];
-  width: number;
-  onClose: () => void;
-  onResize: (width: number) => void;
+  width?: number;
+  onClose?: () => void;
+  onResize?: (width: number) => void;
   onFiltersChange: (filters: string[]) => void;
 }
 
-export function MessageDrawer({ messages, filteredMessages, filters, width, onClose, onResize, onFiltersChange }: MessageDrawerProps) {
+export function MessageDrawer({ embedded = false, messages, filteredMessages, filters, width = 500, onClose, onResize, onFiltersChange }: MessageDrawerProps) {
   const [selectedMessage, setSelectedMessage] = useState<StreamMessage | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const clampedWidth = Math.max(360, Math.min(width, Math.floor(window.innerWidth * 0.82)));
@@ -41,6 +42,7 @@ export function MessageDrawer({ messages, filteredMessages, filters, width, onCl
   }, [messages, filters]);
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!onResize) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     const startX = event.clientX;
     const startWidth = clampedWidth;
@@ -55,13 +57,35 @@ export function MessageDrawer({ messages, filteredMessages, filters, width, onCl
     return message;
   });
 
+  if (embedded) {
+    return (
+      <div className={styles.embeddedDrawer}>
+        <div className={styles.embeddedHeader}>
+          <div className="panel-title"><MessageSquare size={16} /><strong>Messages</strong></div>
+          <div className={styles.count}>{filteredMessages.length} / {messages.length}</div>
+        </div>
+        {filterControls.length > 0 && (
+          <div className={styles.filterStack}>
+            {filterControls.map((control) => (
+              <label key={control.depth}><span>{filterLabel(control.depth)}</span><select value={control.value} onChange={(event) => updateFilter(control.depth, event.target.value)}><option value="all">All</option>{control.options.map((option) => <option key={option} value={option}>{option}</option>)}</select></label>
+            ))}
+          </div>
+        )}
+        <div className={styles.embeddedList} ref={messageListRef}>
+          {selectedMessage && <article className={styles.pinned}><div className={styles.pinnedHeader}><div><strong>{selectedMessage.topic}</strong><span>{new Date(selectedMessage.receivedAt).toLocaleTimeString()}</span></div><button className="icon-button" title="Close message" onClick={() => setSelectedMessage(null)}><X size={17} /></button></div><div className={styles.rowMeta}><span>{selectedMessage.type}</span><span>{selectedMessage.vehicle_id}</span></div><pre className={styles.jsonView}>{jsonSyntaxHighlight(selectedMessage.msg)}</pre></article>}
+          {filteredMessages.length === 0 ? <div className={styles.empty}>No messages match the current filter.</div> : filteredMessages.map((message) => <button key={message.id} className={`${styles.row} ${selectedMessage?.id === message.id ? styles.selected : ""}`} onClick={() => toggleMessage(message)}><div className={styles.rowTop}><strong>{message.topic}</strong><span>{new Date(message.receivedAt).toLocaleTimeString()}</span></div><div className={styles.rowMeta}><span>{message.type}</span><span>{message.vehicle_id}</span></div></button>)}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <aside className={styles.drawer} style={{ width: clampedWidth }}>
       <div className={styles.resizeHandle} onPointerDown={startResize} />
       <div className={styles.header}>
         <div className="panel-title"><MessageSquare size={18} /><strong>Messages</strong></div>
         <div className={styles.count}>{filteredMessages.length} / {messages.length}</div>
-        <button className="icon-button" title="Close messages" onClick={onClose}><X size={19} /></button>
+        {onClose && <button className="icon-button" title="Close messages" onClick={onClose}><X size={19} /></button>}
       </div>
       <div className={styles.filterStack}>
         {filterControls.map((control) => (

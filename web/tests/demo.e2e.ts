@@ -29,11 +29,10 @@ test("Pages demo opens without a server and renders telemetry and both planners"
   await expect(page.getByRole("button", { name: "Sign In", exact: true })).toHaveCount(0);
   await expect(page.locator(".leaflet-marker-pane img[alt=uav]")).toHaveCount(2);
 
-  await page.getByTitle("Messages", { exact: true }).click();
-  await expect(page.getByText("demo-uav-1/telemetry", { exact: true }).first()).toBeVisible();
-  await page.getByTitle("Close messages", { exact: true }).click();
   await page.getByTitle("Settings", { exact: true }).click();
   await expect(page.getByText("RTK Correction", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Messages", exact: true }).click();
+  await expect(page.getByText("demo-uav-1/telemetry", { exact: true }).first()).toBeVisible();
   await page.getByTitle("Settings", { exact: true }).click();
 
   // The global map must not download either planner or the 3D runtime/model.

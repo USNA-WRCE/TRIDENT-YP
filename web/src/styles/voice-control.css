@@ -19,6 +19,18 @@
   backdrop-filter: blur(12px);
 }
 
+.voice-panel.embedded {
+  position: static;
+  width: 100%;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid #e2e8f0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
 .voice-panel-header,
 .voice-location-row,
 .voice-preview-actions {
@@ -162,7 +174,7 @@
 }
 
 @media (max-width: 560px) {
-  .voice-panel {
+  .voice-panel:not(.embedded) {
     position: fixed;
     top: 72px;
     right: 12px;
