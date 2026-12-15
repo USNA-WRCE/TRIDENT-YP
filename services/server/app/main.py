@@ -838,7 +838,11 @@ async def _run_mavlink_bridge(
                 deadline = time.monotonic() + 30.0
                 while not _stop.is_set() and time.monotonic() < deadline:
                     hb_msg = m.wait_heartbeat(timeout=min(0.5, max(0.05, deadline - time.monotonic())))
-                    if hb_msg is not None:
+                    if (
+                        hb_msg is not None
+                        and getattr(hb_msg, "autopilot", _mavutil.mavlink.MAV_AUTOPILOT_INVALID)
+                        != _mavutil.mavlink.MAV_AUTOPILOT_INVALID
+                    ):
                         if _stop.is_set():
                             try:
                                 m.close()
@@ -877,6 +881,13 @@ async def _run_mavlink_bridge(
             print(f"[SITL] {vehicle_id}: frame={frame_name}, autopilot={autopilot_name}, type={vehicle_type}")
         else:
             info["vehicle_type"] = "uav"
+
+        telemetry_state: dict[str, Any] = {
+            "armed": bool(hb.base_mode & _mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED) if hb else False,
+            "mode": getattr(master, "flightmode", "UNKNOWN"),
+            "roll": None,
+            "pitch": None,
+        }
 
         info["status"] = "connected"
         info["error"] = None
@@ -997,7 +1008,7 @@ async def _run_mavlink_bridge(
 
                 # Blocking read — wakes up as soon as a message arrives
                 msg = m.recv_match(
-                    type=["GLOBAL_POSITION_INT", "SYS_STATUS", "BATTERY_STATUS", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "ATTITUDE"],
+                    type=["GLOBAL_POSITION_INT", "HEARTBEAT", "SYS_STATUS", "BATTERY_STATUS", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "ATTITUDE"],
                     blocking=True,
                     timeout=0.1,
                 )
@@ -1011,6 +1022,16 @@ async def _run_mavlink_bridge(
                 last_rx = time.time()
                 msg_type = msg.get_type()
                 now = time.time()
+
+                if msg_type == "HEARTBEAT":
+                    if getattr(msg, "autopilot", _mavutil.mavlink.MAV_AUTOPILOT_INVALID) == _mavutil.mavlink.MAV_AUTOPILOT_INVALID:
+                        continue
+                    telemetry_state["armed"] = bool(msg.base_mode & _mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    try:
+                        telemetry_state["mode"] = master.flightmode or "UNKNOWN"
+                    except Exception:
+                        pass
+                    continue
 
                 if msg_type == "EXTENDED_SYS_STATE":
                     _sitl_landed_state[vehicle_id] = msg.landed_state
@@ -1045,8 +1066,6 @@ async def _run_mavlink_bridge(
         io_thread.start()
 
         last_battery_pct: Optional[float] = None
-        roll_pitch_deg: dict[str, float] = {}
-
         while True:
             if _link_lost.is_set():
                 info["status"] = "error"
@@ -1081,7 +1100,7 @@ async def _run_mavlink_bridge(
 
                         def _forward_sar_telemetry(msg: Any) -> None:
                             try:
-                                _inbound.put_nowait(("GLOBAL_POSITION_INT", msg, time.time()))
+                                _inbound.put_nowait((msg.get_type(), msg, time.time()))
                             except _stdlib_queue.Full:
                                 pass
 
@@ -1137,13 +1156,18 @@ async def _run_mavlink_bridge(
                     ))
 
                 elif msg_type == "ATTITUDE":
-                    roll_pitch_deg = {"roll": math.degrees(msg.roll), "pitch": math.degrees(msg.pitch)}
+                    telemetry_state["roll"] = math.degrees(msg.roll)
+                    telemetry_state["pitch"] = math.degrees(msg.pitch)
                     await ingest_vehicle_message(build_telemetry(
                         vehicle_id,
                         info["vehicle_type"],
                         autopilot={"ArduPilot": "ardupilot", "PX4": "px4"}.get(str(info.get("autopilot"))),
+                        behavior=_sitl_behavior_snapshot(vehicle_id)[0],
+                        mode=telemetry_state["mode"],
+                        armed=telemetry_state["armed"],
                         stamp=now,
-                        **roll_pitch_deg,
+                        roll=telemetry_state["roll"],
+                        pitch=telemetry_state["pitch"],
                     ))
 
                 elif msg_type == "GLOBAL_POSITION_INT":
@@ -1155,7 +1179,11 @@ async def _run_mavlink_bridge(
                         longitude=msg.lon / 1e7,
                         altitude=msg.relative_alt / 1000.0,
                         heading=(hdg / 100.0) if hdg is not None and hdg != 65535 else None,
+                        roll=telemetry_state["roll"],
+                        pitch=telemetry_state["pitch"],
                         behavior=_sitl_behavior_snapshot(vehicle_id)[0],
+                        mode=telemetry_state["mode"],
+                        armed=telemetry_state["armed"],
                         autopilot={"ArduPilot": "ardupilot", "PX4": "px4"}.get(str(info.get("autopilot"))),
                         battery={"percentage": last_battery_pct} if last_battery_pct is not None else None,
                         stamp=now,
@@ -1166,7 +1194,11 @@ async def _run_mavlink_bridge(
                         vehicle_id,
                         info["vehicle_type"],
                         behavior=_sitl_behavior_snapshot(vehicle_id)[0],
+                        mode=telemetry_state["mode"],
+                        armed=telemetry_state["armed"],
                         autopilot={"ArduPilot": "ardupilot", "PX4": "px4"}.get(str(info.get("autopilot"))),
+                        roll=telemetry_state["roll"],
+                        pitch=telemetry_state["pitch"],
                         gps=gps_block_from_mavlink(msg),
                         stamp=now,
                     ))

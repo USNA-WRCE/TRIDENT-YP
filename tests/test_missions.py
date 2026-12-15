@@ -147,14 +147,16 @@ class MissionProtocolTests(unittest.TestCase):
 
     def test_surface_stream_keeps_telemetry_and_ignores_altitude_error(self):
         master = Mock(target_system=7, target_component=1)
-        position = SimpleNamespace(lat=389000000, lon=-764000000, relative_alt=100000)
-        master.recv_match.return_value = position
+        attitude = SimpleNamespace(roll=0.1, pitch=-0.2, get_type=lambda: "ATTITUDE")
+        gps = SimpleNamespace(fix_type=6, satellites_visible=18, get_type=lambda: "GPS_RAW_INT")
+        position = SimpleNamespace(lat=389000000, lon=-764000000, relative_alt=100000, get_type=lambda: "GLOBAL_POSITION_INT")
+        master.recv_match.side_effect = [attitude, gps, position]
         callback = Mock()
         with patch.object(missions, "set_mode"), patch.object(missions, "arm_vehicle", return_value=True), patch.object(missions.time, "sleep"):
             self.assertTrue(missions.stream_waypoints_guided(
                 master, [(38.9, -76.4, 30)], telemetry_callback=callback,
             ))
-        callback.assert_called_once_with(position)
+        self.assertEqual([call.args[0] for call in callback.call_args_list], [attitude, gps, position])
         sent = master.mav.set_position_target_global_int_send.call_args.args
         self.assertEqual(sent[5:8], (389000000, -764000000, 0.0))
 
@@ -165,6 +167,17 @@ class MissionProtocolTests(unittest.TestCase):
         with patch.object(missions, "set_mode"), patch.object(missions, "arm_vehicle", return_value=True), patch.object(missions.time, "sleep"):
             self.assertFalse(missions.stream_waypoints_guided(master, [(38.9, -76.4, 0)], stop_event=stop))
         master.mav.set_position_target_global_int_send.assert_not_called()
+
+    def test_airborne_uav_stream_without_takeoff_preserves_altitude(self):
+        master = Mock(target_system=7, target_component=1)
+        position = SimpleNamespace(lat=389000000, lon=-764000000, relative_alt=30000, get_type=lambda: "GLOBAL_POSITION_INT")
+        master.recv_match.return_value = position
+        with patch.object(missions, "set_mode"), patch.object(missions, "arm_vehicle", return_value=True), patch.object(missions.time, "sleep"):
+            self.assertTrue(missions.stream_waypoints_guided(
+                master, [(38.9, -76.4, 30.0)], include_takeoff=False, surface_vehicle=False,
+            ))
+        sent = master.mav.set_position_target_global_int_send.call_args.args
+        self.assertEqual(sent[5:8], (389000000, -764000000, 30.0))
 
 
 class DeploymentTests(unittest.TestCase):

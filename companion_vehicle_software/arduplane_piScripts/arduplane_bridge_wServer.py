@@ -152,6 +152,10 @@ _landed_state = 0
 _last_land_warn_time = 0.0
 
 
+def _is_autopilot_heartbeat(msg) -> bool:
+    return getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID) != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+
+
 # --------------------------------------------------------------------------
 # Config + web server
 # --------------------------------------------------------------------------
@@ -1080,9 +1084,10 @@ def _create_video_message(vehicle_id: str, video_url: str) -> dict:
 
 def _connect_mavlink(url: str, baud: int):
     master = mavutil.mavlink_connection(url, baud=baud)
-    while not master.wait_heartbeat(timeout=2):
-        pass
-    return master
+    while True:
+        msg = master.recv_match(type="HEARTBEAT", blocking=True, timeout=2)
+        if msg is not None and _is_autopilot_heartbeat(msg):
+            return master
 
 
 async def telemetry_loop(cfg: dict) -> None:
@@ -1105,6 +1110,7 @@ async def telemetry_loop(cfg: dict) -> None:
         (mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, 2),
         (mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, 2),
         (mavutil.mavlink.MAVLINK_MSG_ID_VFR_HUD, 4),
+        (mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, 10),
     ):
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, msg_id, int(1e6 / hz), 0, 0, 0, 0, 0)
     set_cruise_airspeed(master)
@@ -1127,7 +1133,12 @@ async def telemetry_loop(cfg: dict) -> None:
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=0.01)
                             server_msg = json.loads(raw)
-                            if server_msg.get("op") == "command" and server_msg.get("vehicle_id") == vehicle_id:
+                            if (
+                                isinstance(server_msg, dict)
+                                and server_msg.get("op") == "command"
+                                and server_msg.get("vehicle_id") == vehicle_id
+                                and isinstance(server_msg.get("command"), dict)
+                            ):
                                 await handle_command(master, ws, vehicle_id, server_msg)
                         except asyncio.TimeoutError:
                             pass
@@ -1154,11 +1165,12 @@ async def telemetry_loop(cfg: dict) -> None:
                                 with _vehicle_state_lock:
                                     _vehicle_state["groundspeed"] = float(msg.groundspeed)
                             elif kind == "HEARTBEAT":
-                                if msg.get_srcSystem() != master.target_system:
+                                if not _is_autopilot_heartbeat(msg) or msg.get_srcSystem() != master.target_system:
                                     continue
                                 system_status["last_hb_time"] = time.time()
                                 system_status["cube_connected"] = True
                                 system_status["cube_status"] = "Connected"
+                                was_armed = _armed_state
                                 _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                                 system_status["armed"] = _armed_state
                                 try:
@@ -1166,15 +1178,18 @@ async def telemetry_loop(cfg: dict) -> None:
                                     system_status["flight_mode"] = _current_mode
                                 except Exception:
                                     pass
-                                if not _armed_state:
+                                if was_armed and not _armed_state:
                                     behavior_tracker.set(BEHAVIOR_IDLE)
-                                else:
+                                elif _armed_state:
                                     behavior_tracker.observe_mode(_current_mode, guided_modes=("GUIDED", "AUTO", "TAKEOFF", "LOITER"))
                             elif kind in ("GPS_RAW_INT", "GPS2_RAW"):
                                 gps = gps_block_from_mavlink(msg)
                                 system_status["gps_status"] = gps["fix_type_label"]
                                 system_status["satellites"] = gps["satellites"] or 0
-                                await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, behavior=behavior_tracker.get(), autopilot="ardupilot", gps=gps)))
+                                await ws.send(json.dumps(build_telemetry(
+                                    vehicle_id, VEHICLE_TYPE, autopilot="ardupilot",
+                                    behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state, gps=gps,
+                                )))
                             elif kind == "GLOBAL_POSITION_INT":
                                 heading_raw = getattr(msg, "hdg", None)
                                 heading = (heading_raw / 100.0) if heading_raw not in (None, 65535) else None

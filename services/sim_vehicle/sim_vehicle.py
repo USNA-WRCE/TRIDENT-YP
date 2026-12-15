@@ -15,6 +15,7 @@ from yp_common.telemetry import (
     BEHAVIOR_IDLE,
     BEHAVIOR_RETURN_TO_BOAT,
     BEHAVIOR_SHIP_RELATIVE,
+    BEHAVIOR_TAKEOFF,
     EVENT_MISSION_COMPLETE,
     behavior_for_command,
     build_event,
@@ -51,6 +52,8 @@ class VehicleSim:
         self.target = self.random_target()
         self.mode = "loiter"
         self.behavior = BEHAVIOR_IDLE
+        self.armed = True
+        self.takeoff_altitude_m: float | None = None
         self.local_x = 0.0
         self.local_y = 0.0
         self.last_step = time.time()
@@ -163,13 +166,38 @@ class VehicleSim:
         }
 
     def handle_command(self, command: dict[str, Any]) -> None:
-        command_body = command.get("command", command)
+        if command.get("op") != "command" or command.get("vehicle_id") != VEHICLE_ID:
+            return
+        command_body = command.get("command")
+        if not isinstance(command_body, dict):
+            return
+        source = command.get("source")
         command_type = command_body.get("type")
+        requested_behavior = behavior_for_command(command_type, source)
+        if requested_behavior:
+            self.behavior = requested_behavior
+
         if command_type == "ship_relative_trajectory":
             self.start_ship_relative(command_body)
             return
         if command_type != "rtcm_data":
             self.ship_plan = None
+        if command_type == "arm":
+            self.armed = True
+            self.mode = "armed"
+        elif command_type == "disarm":
+            self.armed = False
+            self.mode = "disarmed"
+            self.behavior = BEHAVIOR_IDLE
+            self.mission_waypoints = []
+            self.ship_plan = None
+        elif command_type == "takeoff" and VEHICLE_TYPE not in ("usv", "ugv", "uuv"):
+            self.armed = True
+            self.mode = "takeoff"
+            self.takeoff_altitude_m = float(command_body.get("altitude_m") or 15.0)
+            self.mission_waypoints = []
+            self.target = {"latitude": self.lat, "longitude": self.lon, "altitude": self.takeoff_altitude_m}
+            self.behavior = BEHAVIOR_TAKEOFF
         if command_type == "rtb":
             self.mode = "rtb"
             self.behavior = BEHAVIOR_RETURN_TO_BOAT
@@ -177,7 +205,7 @@ class VehicleSim:
             self.target = {"latitude": HOME_LAT, "longitude": HOME_LON, "altitude": HOME_ALT}
         elif command_type == "rtb_follow":
             self.mode = "rtb_follow"
-            self.behavior = behavior_for_command(command_type) or self.behavior
+            self.behavior = behavior_for_command(command_type, source) or self.behavior
             self.mission_waypoints = []
             target = command_body.get("target", {})
             self.target = {
@@ -185,8 +213,21 @@ class VehicleSim:
                 "longitude": float(target.get("longitude", self.lon)),
                 "altitude": float(target.get("altitude", self.alt)),
             }
-            self.rtb_follow_heading = float(command_body.get("heading", self.heading)) % 360.0
-            self.rtb_follow_speed_mps = max(0.0, float(command_body.get("speed_mps", SPEED_MPS)))
+            velocity_north = command_body.get("velocity_north_ms")
+            velocity_east = command_body.get("velocity_east_ms")
+            if velocity_north is not None or velocity_east is not None:
+                north = float(velocity_north or 0.0)
+                east = float(velocity_east or 0.0)
+                speed = math.hypot(north, east)
+                self.rtb_follow_heading = (
+                    math.degrees(math.atan2(east, north)) % 360.0
+                    if speed > 0.05
+                    else float(command_body.get("heading", self.heading)) % 360.0
+                )
+                self.rtb_follow_speed_mps = speed
+            else:
+                self.rtb_follow_heading = float(command_body.get("heading", self.heading)) % 360.0
+                self.rtb_follow_speed_mps = max(0.0, float(command_body.get("speed_mps", SPEED_MPS)))
         elif command_type == "land_on_boat_step":
             self.mode = "land_on_boat"
             self.behavior = behavior_for_command(command_type) or self.behavior
@@ -203,7 +244,7 @@ class VehicleSim:
             self.rtb_follow_speed_mps = math.hypot(vn, ve)
         elif command_type == "waypoint":
             self.mode = "waypoint"
-            self.behavior = behavior_for_command(command_type, command_body.get("source")) or self.behavior
+            self.behavior = behavior_for_command(command_type, source) or self.behavior
             self.mission_waypoints = []
             self.rtb_follow_heading = None
             self.rtb_follow_speed_mps = None
@@ -261,11 +302,27 @@ class VehicleSim:
                 self.mode = "mission_plan"
                 self.behavior = behavior_for_command(command_type) or self.behavior
                 self.target = self.mission_waypoints.pop(0)
+        elif command_type == "set_mode":
+            mode = command_body.get("mode")
+            if mode:
+                self.mode = str(mode).lower()
 
     def step(self) -> None:
         now = time.time()
         dt = min(0.5, max(0.001, now - self.last_step))
         self.last_step = now
+
+        if not self.armed:
+            return
+
+        if self.mode == "takeoff":
+            if self.takeoff_altitude_m is not None:
+                self.alt += max(-1.0, min(1.0, self.takeoff_altitude_m - self.alt)) * min(1.0, dt)
+                if self.alt >= self.takeoff_altitude_m - 1.0:
+                    self.takeoff_altitude_m = None
+                    self.mode = "guided"
+                    self.behavior = BEHAVIOR_IDLE
+            return
 
         if self.mode == "ship_relative" and not self.update_ship_relative():
             return
@@ -359,7 +416,7 @@ class VehicleSim:
                 heading=self.heading,
                 behavior=self.behavior,
                 mode=self.mode,
-                armed=True,
+                armed=self.armed,
                 simulated=True,
                 battery={"percentage": self.battery, "voltage": 22.2 * self.battery, "current": -4.0},
             )

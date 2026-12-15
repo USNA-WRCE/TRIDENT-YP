@@ -368,7 +368,13 @@ async def run_bridge() -> None:
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=1.0 / max(config_state["SEND_HZ"], 1.0))
                             payload = json.loads(raw)
-                            command = payload.get("command", payload)
+                            if (
+                                not isinstance(payload, dict)
+                                or payload.get("op") != "command"
+                                or payload.get("vehicle_id") != config_state["VEHICLE_ID"]
+                            ):
+                                continue
+                            command = payload.get("command")
                             if isinstance(command, dict):
                                 await adapter.send_command(command, source=str(payload.get("source", "ui")))
                                 runtime_status["last_command_at"] = time.time()

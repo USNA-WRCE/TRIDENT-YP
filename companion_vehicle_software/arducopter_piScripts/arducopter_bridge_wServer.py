@@ -424,13 +424,49 @@ def _ui_ws_url(base_url: str) -> str:
 
 
 _attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
+_attitude_updated = threading.Event()
+_gps_telemetry_lock = threading.Lock()
+_pending_gps_block: dict[str, Any] | None = None
 
 
 def _update_vehicle_state(lat: float, lon: float, alt: float, heading: float | None) -> None:
     with _vehicle_state_lock:
         _vehicle_state.update({"lat": lat, "lon": lon, "alt": alt, "heading_deg": heading, "stamp": time.time()})
 
+def _is_autopilot_heartbeat(msg) -> bool:
+    """Return True if HEARTBEAT comes from the autopilot (not a GCS, gimbal, or companion)."""
+    return getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID) != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+
+
 def _capture_sar_telemetry(msg) -> None:
+    global _landed_state, _armed_state, _pending_gps_block
+    msg_type = msg.get_type()
+    if msg_type == "ATTITUDE":
+        _attitude_deg["roll"] = math.degrees(msg.roll)
+        _attitude_deg["pitch"] = math.degrees(msg.pitch)
+        _attitude_updated.set()
+        return
+    if msg_type == "HEARTBEAT":
+        if not _is_autopilot_heartbeat(msg):
+            return
+        system_status["last_hb_time"] = time.time()
+        armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        was_armed = _armed_state
+        _armed_state = armed
+        if was_armed and not armed:
+            behavior_tracker.set(BEHAVIOR_IDLE)
+        return
+    if msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
+        system_status["gps_status"] = get_gps_fix_label(getattr(msg, "fix_type", 0))
+        system_status["satellites"] = getattr(msg, "satellites_visible", 0)
+        with _gps_telemetry_lock:
+            _pending_gps_block = gps_block_from_mavlink(msg)
+        return
+    if msg_type == "EXTENDED_SYS_STATE":
+        _landed_state = msg.landed_state
+        return
+    if msg_type != "GLOBAL_POSITION_INT":
+        return
     heading_raw = getattr(msg, "hdg", None)
     with _sar_telemetry_lock:
         _sar_latest_nav.update({
@@ -506,6 +542,13 @@ def _stop_ship_relative_mission() -> None:
     _ship_relative_thread = None
     _ship_relative_stop_event = None
 
+def _stop_sar_mission(wait_s: float = 2.0) -> None:
+    _sar_stop_event.set()
+    if _sar_mission_lock.locked():
+        deadline = time.monotonic() + wait_s
+        while _sar_mission_lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
 def _launch_ship_relative_mission(master, command_data: dict) -> None:
     global _ship_relative_thread, _ship_relative_stop_event
     if not command_data.get("ship_vehicle_id") or not command_data.get("local_waypoints"): return
@@ -517,10 +560,18 @@ def _launch_ship_relative_mission(master, command_data: dict) -> None:
     _ship_relative_thread.start()
 
 def _run_ship_relative_mission(master, ship_vehicle_id: str, local_waypoints: list, arrival_radius_m: float, update_hz: float, stop_event: threading.Event, face_ship: bool = False, loop_count: int = 1, hold_last_waypoint: bool = False) -> None:
+    global _armed_state
     update_period_s = 1.0 / max(update_hz, 1.0)
     # SET_POSITION_TARGET_GLOBAL_INT is silently ignored unless already armed in GUIDED.
-    sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
-    sar_missions.arm_vehicle(master)
+    _stop_sar_mission()
+    with _sar_mission_lock:
+        if stop_event.is_set():
+            return
+        behavior_tracker.set(BEHAVIOR_SHIP_RELATIVE)
+        sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
+        if not _armed_state:
+            if sar_missions.arm_vehicle(master):
+                _armed_state = True
     repeated_waypoints = local_waypoints * max(1, min(100, int(loop_count)))
     for index, waypoint in enumerate(repeated_waypoints, start=1):
         while not stop_event.is_set():
@@ -632,32 +683,53 @@ def disarm_vehicle(master) -> None:
 # --- SAR MISSIONS THREAD TARGETS ---
 
 def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m: float, altitude_m: float) -> None:
-    if VEHICLE_TYPE in ["usv", "ugv"]: altitude_m = 0.0
+    is_surface = VEHICLE_TYPE in ("usv", "ugv")
+    if is_surface: altitude_m = 0.0
+    _stop_sar_mission()
     with _sar_mission_lock:
+        if behavior_tracker.get() != BEHAVIOR_SEARCH_GRID:
+            return
+        behavior_tracker.set(BEHAVIOR_SEARCH_GRID)
         _sar_stop_event.clear()
         try:
-            sar_missions.execute_search_grid_streaming(master, lat, lon, grid_size_m, swath_m, altitude_m, include_takeoff=SAR_INCLUDE_TAKEOFF, takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS, arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry)
+            sar_missions.execute_search_grid_streaming(master, lat, lon, grid_size_m, swath_m, altitude_m, include_takeoff=(SAR_INCLUDE_TAKEOFF and not _armed_state), takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS, arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry, surface_vehicle=is_surface)
         except Exception as exc: pass
-        finally: behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
+        finally:
+            if not _sar_stop_event.is_set():
+                behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
 
 def _run_mob_search(master, track_points: list, corridor_half_width_m: float, swath_m: float, altitude_m: float, takeoff_altitude_m: float, climb_speed_ms: float) -> None:
-    if VEHICLE_TYPE in ["usv", "ugv"]: altitude_m, takeoff_altitude_m = 0.0, 0.0
+    is_surface = VEHICLE_TYPE in ("usv", "ugv")
+    if is_surface: altitude_m, takeoff_altitude_m = 0.0, 0.0
+    _stop_sar_mission()
     with _sar_mission_lock:
+        if behavior_tracker.get() != BEHAVIOR_MOB_SEARCH:
+            return
+        behavior_tracker.set(BEHAVIOR_MOB_SEARCH)
         _sar_stop_event.clear()
         try:
-            sar_missions.execute_mob_search_streaming(master, track_points, corridor_half_width_m=corridor_half_width_m, swath_m=swath_m, altitude_m=altitude_m, takeoff_altitude_m=takeoff_altitude_m, climb_speed_ms=climb_speed_ms, include_takeoff=SAR_INCLUDE_TAKEOFF, arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry)
+            sar_missions.execute_mob_search_streaming(master, track_points, corridor_half_width_m=corridor_half_width_m, swath_m=swath_m, altitude_m=altitude_m, takeoff_altitude_m=takeoff_altitude_m, climb_speed_ms=climb_speed_ms, include_takeoff=(SAR_INCLUDE_TAKEOFF and not _armed_state), arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry, surface_vehicle=is_surface)
         except Exception as exc: pass
-        finally: behavior_tracker.finish(BEHAVIOR_MOB_SEARCH)
+        finally:
+            if not _sar_stop_event.is_set():
+                behavior_tracker.finish(BEHAVIOR_MOB_SEARCH)
 
 def _run_takeoff(master, altitude_m: float) -> None:
+    global _armed_state
     try:
+        _stop_sar_mission()
         with _sar_mission_lock:
+            if behavior_tracker.get() != BEHAVIOR_TAKEOFF:
+                return
+            behavior_tracker.set(BEHAVIOR_TAKEOFF)
             sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
             time.sleep(0.3)
-            if not sar_missions.arm_vehicle(master):
-                print("[MISSION] Takeoff arm failed")
-                behavior_tracker.finish(BEHAVIOR_TAKEOFF)
-                return
+            if not _armed_state:
+                if not sar_missions.arm_vehicle(master):
+                    print("[MISSION] Takeoff arm failed")
+                    behavior_tracker.finish(BEHAVIOR_TAKEOFF)
+                    return
+                _armed_state = True
             time.sleep(0.3)
             master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, float("nan"), 0, 0, altitude_m)
             print(f"[MISSION] Takeoff command sent to {altitude_m}m")
@@ -673,7 +745,12 @@ def _run_takeoff(master, altitude_m: float) -> None:
         behavior_tracker.finish(BEHAVIOR_TAKEOFF)
 
 def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guided_on_complete: bool) -> None:
+    global _armed_state
+    _stop_sar_mission()
     with _sar_mission_lock:
+        if behavior_tracker.get() != BEHAVIOR_ABSOLUTE_MISSION:
+            return
+        behavior_tracker.set(BEHAVIOR_ABSOLUTE_MISSION)
         try:
             mission_items = sar_missions.build_mission_items(
                 waypoints,
@@ -701,7 +778,8 @@ def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guide
                     print("[MISSION] Vehicle disarmed on ground. Arming in GUIDED mode...")
                     sar_missions.set_mode(master, "GUIDED", wait_for_ack=False)
                     time.sleep(0.3)
-                    sar_missions.arm_vehicle(master)
+                    if sar_missions.arm_vehicle(master):
+                        _armed_state = True
                     time.sleep(0.3)
                     sar_missions.set_mode(master, "AUTO", wait_for_ack=False)
                     time.sleep(0.3)
@@ -768,7 +846,7 @@ def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guide
 # --- MAIN TELEMETRY LOOP ---
 
 async def telemetry_loop(current_config: dict) -> None:
-    global VEHICLE_TYPE, SAR_INCLUDE_TAKEOFF, _landed_state, _armed_state
+    global VEHICLE_TYPE, SAR_INCLUDE_TAKEOFF, _landed_state, _armed_state, _pending_gps_block
 
     vehicle_id = current_config["vehicle_id"]
     server_ws_url = current_config["server_ws_url"]
@@ -787,8 +865,10 @@ async def telemetry_loop(current_config: dict) -> None:
         # Non-blocking heartbeat loop
         msg = None
         while not msg:
-            msg = master.recv_match(type='HEARTBEAT', blocking=False)
-            if not msg:
+            candidate = master.recv_match(type='HEARTBEAT', blocking=False)
+            if candidate and _is_autopilot_heartbeat(candidate):
+                msg = candidate
+            else:
                 await asyncio.sleep(0.5)
                 
         system_status["cube_connected"] = True
@@ -851,6 +931,7 @@ async def telemetry_loop(current_config: dict) -> None:
                                 _stop_ship_relative_mission()
 
                             if cmd_type != "rtcm_data":
+                                _sar_stop_event.set()
                                 behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
 
                             if cmd_type == "rtb_follow":
@@ -922,8 +1003,11 @@ async def telemetry_loop(current_config: dict) -> None:
             for msg in msgs:
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
+                    if not _is_autopilot_heartbeat(msg):
+                        continue
                     system_status["last_hb_time"] = now
                     armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    was_armed = _armed_state
                     # if _armed_state and not armed:
                     #     print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
                     #     threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
@@ -932,7 +1016,8 @@ async def telemetry_loop(current_config: dict) -> None:
                         system_status["flight_mode"] = master.flightmode
                     except Exception: pass
                     if not armed:
-                        behavior_tracker.set(BEHAVIOR_IDLE)
+                        if was_armed:
+                            behavior_tracker.set(BEHAVIOR_IDLE)
                     else:
                         behavior_tracker.observe_mode(system_status["flight_mode"])
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
@@ -958,6 +1043,21 @@ async def telemetry_loop(current_config: dict) -> None:
                     _attitude_deg["pitch"] = math.degrees(msg.pitch)
                     attitude_updated = True
 
+            if _attitude_updated.is_set():
+                _attitude_updated.clear()
+                attitude_updated = True
+
+            pending_gps = None
+            with _gps_telemetry_lock:
+                if _pending_gps_block is not None:
+                    pending_gps = _pending_gps_block
+                    _pending_gps_block = None
+
+            if pending_gps is not None and ws is not None:
+                try:
+                    await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, autopilot="ardupilot", behavior=behavior_tracker.get(), gps=pending_gps)))
+                except Exception: pass
+
             if not msgs:
                 telemetry_sample = _snapshot_sar_telemetry()
                 if telemetry_sample is not None: _update_vehicle_state(*telemetry_sample)
@@ -968,7 +1068,7 @@ async def telemetry_loop(current_config: dict) -> None:
                     position_sent = False
                     if telemetry_sample is not None and (now - last_send_time) >= (1.0 / send_hz):
                         lat, lon, alt, heading = telemetry_sample
-                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state)))
+                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state, autopilot="ardupilot")))
                         last_send_time = now
                         position_sent = True
 
@@ -977,6 +1077,9 @@ async def telemetry_loop(current_config: dict) -> None:
                             vehicle_id,
                             VEHICLE_TYPE,
                             autopilot="ardupilot",
+                            behavior=behavior_tracker.get(),
+                            mode=system_status["flight_mode"],
+                            armed=_armed_state,
                             roll=_attitude_deg["roll"],
                             pitch=_attitude_deg["pitch"],
                         )))

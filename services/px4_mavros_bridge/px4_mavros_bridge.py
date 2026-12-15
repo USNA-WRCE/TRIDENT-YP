@@ -38,6 +38,7 @@ SUBSCRIPTIONS: list[tuple[str, str]] = [
     ("/mavros/global_position/global", "sensor_msgs/NavSatFix"),
     ("/mavros/global_position/compass_hdg", "std_msgs/Float64"),
     ("/mavros/global_position/rel_alt", "std_msgs/Float64"),
+    ("/mavros/imu/data", "sensor_msgs/Imu"),
     ("/mavros/battery", "sensor_msgs/BatteryState"),
     ("/mavros/gpsstatus/gps1/raw", "mavros_msgs/GPSRAW"),
 ]
@@ -111,10 +112,12 @@ class Bridge:
         if topic == "/mavros/state":
             mode = msg.get("mode")
             armed = bool(msg.get("armed"))
+            was_armed = bool(self.latest.get("armed", False))
             self.latest["mode"] = mode
             self.latest["armed"] = armed
             if not armed:
-                self.behavior_tracker.set(BEHAVIOR_IDLE)
+                if was_armed:
+                    self.behavior_tracker.set(BEHAVIOR_IDLE)
             else:
                 self.behavior_tracker.observe_mode(mode, guided_modes=("OFFBOARD", "GUIDED", "AUTO.TAKEOFF", "AUTO.LAND"), auto_modes=("AUTO.MISSION", "AUTO"))
         elif topic == "/mavros/global_position/global":
@@ -133,6 +136,17 @@ class Bridge:
             self.latest["battery"] = {key: finite(msg.get(key)) for key in ("percentage", "voltage", "current")}
         elif topic == "/mavros/gpsstatus/gps1/raw":
             self.latest["gps"] = gps_block_from_mavlink(SimpleNamespace(**msg))
+        elif topic == "/mavros/imu/data":
+            orientation = msg.get("orientation") or {}
+            values = [finite(orientation.get(key)) for key in ("x", "y", "z", "w")]
+            if all(value is not None for value in values):
+                qx, qy, qz, qw = (float(value) for value in values)
+                self.latest["roll"] = math.degrees(math.atan2(
+                    2.0 * (qw * qx + qy * qz),
+                    1.0 - 2.0 * (qx * qx + qy * qy),
+                ))
+                sin_pitch = 2.0 * (qw * qy - qz * qx)
+                self.latest["pitch"] = math.degrees(math.asin(max(-1.0, min(1.0, sin_pitch))))
         self.update_goal_progress()
 
     def update_goal_progress(self) -> None:
@@ -160,6 +174,9 @@ class Bridge:
                     behavior=self.behavior_tracker.get(),
                     mode=latest.get("mode"),
                     armed=latest.get("armed"),
+                    roll=latest.get("roll"),
+                    pitch=latest.get("pitch"),
+                    autopilot="px4",
                     battery=latest.get("battery"),
                     gps=latest.get("gps"),
                 )))
@@ -172,7 +189,9 @@ class Bridge:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            command = payload.get("command", payload)
+            if not isinstance(payload, dict) or payload.get("op") != "command" or payload.get("vehicle_id") != VEHICLE_ID:
+                continue
+            command = payload.get("command")
             if not isinstance(command, dict):
                 continue
             if payload.get("op") == "command" and command.get("type") != "rtcm_data":

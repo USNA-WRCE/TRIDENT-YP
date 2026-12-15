@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -60,9 +61,9 @@ from yp_common.telemetry import (
 )
 
 VEHICLE_TYPE = "uav"
-TRACKED_COMMANDS = {"waypoint", "rtb_follow", "land_on_boat_step", "takeoff", "mission_plan", "disarm"}
 behavior_tracker = BehaviorTracker()
 _armed_state = False
+_attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
 _takeoff_target_alt: Optional[float] = None
 
 DEFAULT_BAUD = 57600
@@ -478,10 +479,10 @@ async def handle_server_messages(
         print(f"[WEBSOCKET] received command: {command}")
         global _takeoff_target_alt
         cmd_type = command.get("type")
-        if cmd_type in TRACKED_COMMANDS:
+        if cmd_type != "rtcm_data":
             behavior_tracker.set(behavior_for_command(cmd_type, payload.get("source")))
-            if cmd_type == "takeoff":
-                _takeoff_target_alt = float(command.get("altitude_m") or 15.0)
+        if cmd_type == "takeoff":
+            _takeoff_target_alt = float(command.get("altitude_m") or 15.0)
         touched_down = await asyncio.to_thread(send_radio_command, master, command, payload.get("source"))
         if touched_down:
             behavior_tracker.set(BEHAVIOR_IDLE)
@@ -506,12 +507,13 @@ async def read_mavlink_telemetry(
     master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, int(1e6 / 2), 0, 0, 0, 0, 0)
     master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, int(1e6 / 2), 0, 0, 0, 0, 0)
     master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, int(1e6 / 2), 0, 0, 0, 0, 0)
+    master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, int(1e6 / 10), 0, 0, 0, 0, 0)
 
     last_rx = time.time()
     while True:
         msg = await asyncio.to_thread(
             master.recv_match,
-            type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT"],
+            type=["GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT", "ATTITUDE"],
             blocking=True,
             timeout=5,
         )
@@ -529,14 +531,19 @@ async def read_mavlink_telemetry(
             continue
         if msg.get_type() == "HEARTBEAT":
             if msg.get_srcSystem() == master.target_system and msg.get_srcComponent() == master.target_component:
+                was_armed = _armed_state
                 _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                 if _armed_state:
                     behavior_tracker.observe_mode(master.flightmode)
-                else:
+                elif was_armed:
                     behavior_tracker.set(BEHAVIOR_IDLE)
             continue
         if msg.get_type() in ("GPS_RAW_INT", "GPS2_RAW"):
-            await websocket.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, gps=gps_block_from_mavlink(msg))))
+            await websocket.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, autopilot="ardupilot", gps=gps_block_from_mavlink(msg))))
+            continue
+        if msg.get_type() == "ATTITUDE":
+            _attitude_deg["roll"] = math.degrees(msg.roll)
+            _attitude_deg["pitch"] = math.degrees(msg.pitch)
             continue
 
         lat = msg.lat / 1e7
@@ -553,7 +560,9 @@ async def read_mavlink_telemetry(
         payload = build_telemetry(
             vehicle_id, VEHICLE_TYPE,
             latitude=lat, longitude=lon, altitude=alt, heading=heading,
+            roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"],
             behavior=behavior_tracker.get(), mode=master.flightmode, armed=_armed_state,
+            autopilot="ardupilot",
         )
         try:
             await websocket.send(json.dumps(payload))
