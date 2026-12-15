@@ -91,6 +91,7 @@ system_status = {
     "ws_connected": False,
     "ws_status": "Connecting...",
     "flight_mode": "UNKNOWN",
+    "armed": False,
     "available_modes": [],
     "gps_status": "No Fix",
     "satellites": 0,
@@ -99,6 +100,11 @@ system_status = {
     "water_depth_m": None,
 }
 behavior_tracker = BehaviorTracker(on_change=lambda behavior: system_status.__setitem__("behavior", behavior))
+_attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
+
+
+def _is_autopilot_heartbeat(msg) -> bool:
+    return getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID) != mavutil.mavlink.MAV_AUTOPILOT_INVALID
 
 _hydro_last_sample = 0.0
 _HYDRO_TIMEOUT_S = 10.0
@@ -1154,14 +1160,15 @@ async def telemetry_loop(current_config: dict) -> None:
             mav_master = master
 
         msg = None
-        while not msg:
+        while not msg or not _is_autopilot_heartbeat(msg):
             msg = master.recv_match(type='HEARTBEAT', blocking=False)
-            if not msg:
+            if not msg or not _is_autopilot_heartbeat(msg):
                 await asyncio.sleep(0.5)
 
         system_status["cube_connected"] = True
         system_status["cube_status"] = "Connected"
         system_status["last_hb_time"] = time.time()
+        system_status["armed"] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
 
         custom_mode_val = getattr(msg, "custom_mode", 0)
         mode_names = {0: "MANUAL", 4: "HOLD", 10: "AUTO", 11: "RTL", 12: "LOITER", 15: "GUIDED"}
@@ -1171,6 +1178,7 @@ async def telemetry_loop(current_config: dict) -> None:
         master.mav.request_data_stream_send(master.target_system, master.target_component, mavutil.mavlink.MAV_DATA_STREAM_EXTENDED_STATUS, 2, 1)
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, int(1e6 / 2), 0, 0, 0, 0, 0)
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, int(1e6 / 2), 0, 0, 0, 0, 0)
+        master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, int(1e6 / 10), 0, 0, 0, 0, 0)
 
         ws_last_connect_attempt = 0.0
         last_send_time = time.time()
@@ -1202,7 +1210,12 @@ async def telemetry_loop(current_config: dict) -> None:
                     response = await asyncio.wait_for(ws.recv(), timeout=0.01)
                     try:
                         server_msg = json.loads(response)
-                        if server_msg.get("op") == "command" and server_msg.get("vehicle_id") == vehicle_id:
+                        if (
+                            isinstance(server_msg, dict)
+                            and server_msg.get("op") == "command"
+                            and server_msg.get("vehicle_id") == vehicle_id
+                            and isinstance(server_msg.get("command"), dict)
+                        ):
                             command_data = server_msg.get("command", {})
                             cmd_type = command_data.get("type")
                             cmd_source = server_msg.get("source")
@@ -1402,7 +1415,7 @@ async def telemetry_loop(current_config: dict) -> None:
             # Drain the buffer each tick so HEARTBEAT isn't stuck behind a backlog.
             msgs = []
             while not mission_busy and len(msgs) < 50:
-                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW"], blocking=False)
+                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "ATTITUDE"], blocking=False)
                 if m is None:
                     break
                 msgs.append(m)
@@ -1410,19 +1423,33 @@ async def telemetry_loop(current_config: dict) -> None:
             for msg in msgs:
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
+                    if not _is_autopilot_heartbeat(msg):
+                        continue
                     system_status["last_hb_time"] = now
+                    was_armed = bool(system_status["armed"])
+                    system_status["armed"] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                     custom_mode_val = getattr(msg, "custom_mode", 0)
                     mode_names = {0: "MANUAL", 4: "HOLD", 10: "AUTO", 11: "RTL", 12: "LOITER", 15: "GUIDED"}
                     system_status["flight_mode"] = mode_names.get(custom_mode_val, f"MODE_{custom_mode_val}")
-                    behavior_tracker.observe_mode(system_status["flight_mode"], guided_modes=("AUTO", "GUIDED"))
+                    if was_armed and not system_status["armed"]:
+                        behavior_tracker.set(BEHAVIOR_IDLE)
+                    elif system_status["armed"]:
+                        behavior_tracker.observe_mode(system_status["flight_mode"], guided_modes=("AUTO", "GUIDED"))
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
                     system_status["gps_status"] = get_gps_fix_label(getattr(msg, "fix_type", 0))
                     system_status["satellites"] = getattr(msg, "satellites_visible", 0)
                     if ws is not None:
                         try:
-                            await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
+                            await ws.send(json.dumps(build_telemetry(
+                                vehicle_id, VEHICLE_TYPE, autopilot="ardupilot",
+                                behavior=behavior_tracker.get(), mode=system_status["flight_mode"],
+                                armed=system_status["armed"], gps=gps_block_from_mavlink(msg),
+                            )))
                         except Exception:
                             pass
+                elif msg_type == "ATTITUDE":
+                    _attitude_deg["roll"] = math.degrees(msg.roll)
+                    _attitude_deg["pitch"] = math.degrees(msg.pitch)
                 elif msg_type == "GLOBAL_POSITION_INT":
                     lat, lon = msg.lat / 1e7, msg.lon / 1e7
                     heading_raw = getattr(msg, "hdg", None)
@@ -1441,11 +1468,22 @@ async def telemetry_loop(current_config: dict) -> None:
                 try:
                     if telemetry_sample is not None and (now - last_send_time) >= (1.0 / send_hz):
                         lat, lon, heading = telemetry_sample
-                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=0.0, heading=heading, behavior=behavior_tracker.get(), mode=system_status["flight_mode"])))
+                        await ws.send(json.dumps(build_telemetry(
+                            vehicle_id, VEHICLE_TYPE, autopilot="ardupilot",
+                            latitude=lat, longitude=lon, altitude=0.0, heading=heading,
+                            roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"],
+                            behavior=behavior_tracker.get(), mode=system_status["flight_mode"],
+                            armed=system_status["armed"],
+                        )))
                         last_send_time = now
 
                     if now - last_depth_send_time >= (1.0 / send_hz):
-                        depth_telemetry = build_telemetry(vehicle_id, VEHICLE_TYPE)
+                        depth_telemetry = build_telemetry(
+                            vehicle_id, VEHICLE_TYPE, autopilot="ardupilot",
+                            roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"],
+                            behavior=behavior_tracker.get(), mode=system_status["flight_mode"],
+                            armed=system_status["armed"],
+                        )
                         depth_telemetry["water_depth_m"] = _fresh_water_depth()
                         await ws.send(json.dumps(depth_telemetry))
                         last_depth_send_time = now

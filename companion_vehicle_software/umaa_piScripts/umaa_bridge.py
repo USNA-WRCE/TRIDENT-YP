@@ -13,8 +13,11 @@ import websockets
 
 from yp_common.telemetry import (
     BEHAVIOR_IDLE,
+    BEHAVIOR_LANDING,
     BEHAVIOR_RETURN_TO_BOAT,
     BEHAVIOR_SHIP_RELATIVE,
+    BEHAVIOR_TAKEOFF,
+    EVENT_LAND_ON_BOAT_TOUCHDOWN,
     EVENT_MISSION_COMPLETE,
     behavior_for_command,
     build_event,
@@ -181,6 +184,7 @@ class LoopbackUmaaAdapter(UmaaAdapter):
         self._alt = LOOPBACK_ALT
         self._heading = LOOPBACK_HEADING % 360.0
         self._battery = max(0.0, min(1.0, LOOPBACK_BATTERY))
+        self._armed = True
         self._last_tick = time.time()
         self._target: dict[str, float] | None = None
         self._mission_queue: list[dict[str, float]] = []
@@ -241,6 +245,14 @@ class LoopbackUmaaAdapter(UmaaAdapter):
                 if self._mission_queue:
                     self._target = self._mission_queue.pop(0)
                     self._mode = "mission"
+                elif self._mode == "landing":
+                    self._target = None
+                    self._mode = "landed"
+                    self._behavior = BEHAVIOR_IDLE
+                    self._armed = False
+                    self._events.put_nowait(
+                        TelemetryEvent(VEHICLE_ID, VEHICLE_TYPE, event=EVENT_LAND_ON_BOAT_TOUCHDOWN)
+                    )
                 else:
                     self._mode = "holding"
                     self._behavior = BEHAVIOR_IDLE
@@ -296,6 +308,9 @@ class LoopbackUmaaAdapter(UmaaAdapter):
 
     async def send_command(self, command: dict[str, Any], source: str | None = None) -> None:
         cmd_type = str(command.get("type") or "")
+        requested_behavior = behavior_for_command(cmd_type, source)
+        if requested_behavior:
+            self._behavior = requested_behavior
         if cmd_type in {"waypoint", "rtb_follow"}:
             target = command.get("target") or {}
             self._mission_queue = []
@@ -323,6 +338,35 @@ class LoopbackUmaaAdapter(UmaaAdapter):
             self._mode = "holding"
             self._mission_active = False
             self._behavior = BEHAVIOR_IDLE
+        elif cmd_type == "arm":
+            self._armed = True
+            self._mode = "armed"
+        elif cmd_type == "disarm":
+            self._armed = False
+            self._target = None
+            self._mission_queue = []
+            self._mission_active = False
+            self._mode = "disarmed"
+            self._behavior = BEHAVIOR_IDLE
+        elif cmd_type == "takeoff" and VEHICLE_TYPE not in {"usv", "ugv", "uuv"}:
+            self._armed = True
+            self._target = {
+                "latitude": self._lat,
+                "longitude": self._lon,
+                "altitude": float(command.get("altitude_m") or 15.0),
+            }
+            self._mode = "takeoff"
+            self._behavior = BEHAVIOR_TAKEOFF
+        elif cmd_type == "land_on_boat_step":
+            target = command.get("target") or {}
+            self._armed = True
+            self._target = {
+                "latitude": float(target.get("latitude", self._lat)),
+                "longitude": float(target.get("longitude", self._lon)),
+                "altitude": float(target.get("altitude", self._alt)),
+            }
+            self._mode = "landing"
+            self._behavior = BEHAVIOR_LANDING
         elif cmd_type == "mission_plan":
             waypoints = command.get("waypoints") or []
             parsed: list[dict[str, float]] = []
@@ -355,9 +399,7 @@ class LoopbackUmaaAdapter(UmaaAdapter):
         elif cmd_type == "set_mode":
             mode = command.get("mode")
             if mode:
-                # For UMAA bridge, map mode strings to internal mode states if needed
-                # For now, just log the request
-                print(f"[LOOPBACK] set_mode requested: {mode}")
+                self._mode = str(mode).lower()
         print(f"[LOOPBACK] command source={source} payload={command}")
 
     async def _queue_telemetry(self) -> None:
@@ -371,7 +413,7 @@ class LoopbackUmaaAdapter(UmaaAdapter):
                 heading=self._heading,
                 behavior=self._behavior,
                 mode=self._mode,
-                armed=self._target is not None,
+                armed=self._armed,
                 battery={"percentage": self._battery, "voltage": 24.0, "current": 0.0},
             )
         )
@@ -503,7 +545,9 @@ async def run_bridge() -> None:
                         except json.JSONDecodeError:
                             continue
 
-                        command = payload.get("command", payload)
+                        if not isinstance(payload, dict) or payload.get("op") != "command" or payload.get("vehicle_id") != VEHICLE_ID:
+                            continue
+                        command = payload.get("command")
                         if not isinstance(command, dict):
                             continue
 

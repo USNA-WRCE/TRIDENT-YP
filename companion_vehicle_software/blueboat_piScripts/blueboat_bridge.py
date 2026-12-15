@@ -89,6 +89,7 @@ _ship_state = {
 }
 _ship_relative_thread: threading.Thread | None = None
 _ship_relative_stop_event: threading.Event | None = None
+_attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
 _last_rtb_step_time = 0.0
 _rtb_guided_forced = False
 behavior_tracker = BehaviorTracker()
@@ -111,6 +112,10 @@ def _update_vehicle_state(lat: float, lon: float, alt: float, heading: float | N
         _vehicle_state["alt"] = alt
         _vehicle_state["heading_deg"] = heading
         _vehicle_state["stamp"] = time.time()
+
+
+def _is_autopilot_heartbeat(msg) -> bool:
+    return getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID) != mavutil.mavlink.MAV_AUTOPILOT_INVALID
 
 
 def _capture_sar_telemetry(msg) -> None:
@@ -420,6 +425,18 @@ def follow_yp_velocity(master, command_data: dict) -> None:
     )
 
 
+def _rtb_waypoint_should_force_guided() -> bool:
+    global _last_rtb_step_time, _rtb_guided_forced
+    now = time.monotonic()
+    if now - _last_rtb_step_time > 1.0:
+        _rtb_guided_forced = False
+    _last_rtb_step_time = now
+    if _rtb_guided_forced:
+        return False
+    _rtb_guided_forced = True
+    return True
+
+
 async def telemetry_loop() -> None:
     # Need access to global flags to update them based on heartbeat
     global VEHICLE_TYPE
@@ -439,7 +456,9 @@ async def telemetry_loop() -> None:
     master = mavutil.mavlink_connection(MAVLINK_URL)
 
     print("[INFO] Waiting for heartbeat...")
-    msg = master.wait_heartbeat()
+    msg = None
+    while msg is None or not _is_autopilot_heartbeat(msg):
+        msg = master.recv_match(type="HEARTBEAT", blocking=True)
 
     print("[SUCCESS] Heartbeat received!")
     print(f"[INFO] Target System: {master.target_system}")
@@ -463,6 +482,7 @@ async def telemetry_loop() -> None:
     )
     master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, int(1e6 / 2), 0, 0, 0, 0, 0)
     master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, int(1e6 / 2), 0, 0, 0, 0, 0)
+    master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, int(1e6 / 10), 0, 0, 0, 0, 0)
     print("[SUCCESS] Telemetry stream requested")
 
     asyncio.create_task(ship_state_listener_loop())
@@ -607,27 +627,34 @@ async def telemetry_loop() -> None:
                 # 2. Check for MAVLink telemetry (non-blocking).
                 msg = None
                 if not _sar_mission_lock.locked():
-                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT"], blocking=False)
+                    msg = master.recv_match(type=["GLOBAL_POSITION_INT", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT", "ATTITUDE"], blocking=False)
                
                 if msg is not None or _sar_mission_lock.locked():
                     last_mav_rx = time.time()
                 elif time.time() - last_mav_rx > 5.0:
                     raise ConnectionError("MAVLink connection lost (no telemetry for 5s)")
+                if msg is not None and msg.get_type() == "HEARTBEAT" and not _is_autopilot_heartbeat(msg):
+                    msg = None
                 # 3. Process and send telemetry at the specified SEND_HZ rate
                 now = time.time()
                 telemetry_sample = None
                 if msg is not None and msg.get_type() == "HEARTBEAT":
+                    was_armed = _armed_state
                     _armed_state = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                     try:
                         _current_mode = master.flightmode
                     except Exception:
                         pass
                     if not _armed_state:
-                        behavior_tracker.set(BEHAVIOR_IDLE)
+                        if was_armed:
+                            behavior_tracker.set(BEHAVIOR_IDLE)
                     else:
                         behavior_tracker.observe_mode(_current_mode)
                 elif msg is not None and msg.get_type() in ("GPS_RAW_INT", "GPS2_RAW"):
-                    await ws.send(json.dumps(build_telemetry(VEHICLE_ID, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
+                    await ws.send(json.dumps(build_telemetry(VEHICLE_ID, VEHICLE_TYPE, autopilot="ardupilot", behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
+                elif msg is not None and msg.get_type() == "ATTITUDE":
+                    _attitude_deg["roll"] = math.degrees(msg.roll)
+                    _attitude_deg["pitch"] = math.degrees(msg.pitch)
                 elif msg is not None:
                     lat = msg.lat / 1e7
                     lon = msg.lon / 1e7
@@ -646,7 +673,7 @@ async def telemetry_loop() -> None:
 
                     lat, lon, alt, heading = telemetry_sample
 
-                    payload = build_telemetry(VEHICLE_ID, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state)
+                    payload = build_telemetry(VEHICLE_ID, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=_current_mode, armed=_armed_state, autopilot="ardupilot")
                     json_payload = json.dumps(payload)
 
                     await ws.send(json_payload)

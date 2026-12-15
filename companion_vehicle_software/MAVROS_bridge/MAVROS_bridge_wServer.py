@@ -84,6 +84,7 @@ DEFAULT_SUBSCRIPTIONS: list[tuple[str, str]] = [
     ("/mavros/global_position/global", "sensor_msgs/NavSatFix"),
     ("/mavros/global_position/compass_hdg", "std_msgs/Float64"),
     ("/mavros/global_position/rel_alt", "std_msgs/Float64"),
+    ("/mavros/imu/data", "sensor_msgs/Imu"),
     ("/mavros/battery", "sensor_msgs/BatteryState"),
     ("/mavros/gpsstatus/gps1/raw", "mavros_msgs/GPSRAW"),
 ]
@@ -478,6 +479,17 @@ class Bridge:
             if isinstance(heading, (int, float)):
                 self.last_heading = float(heading) % 360
                 latest["heading"] = self.last_heading
+        elif topic == "/mavros/imu/data":
+            orientation = msg.get("orientation") or {}
+            values = [_finite(orientation.get(key)) for key in ("x", "y", "z", "w")]
+            if all(value is not None for value in values):
+                qx, qy, qz, qw = (float(value) for value in values)
+                latest["roll"] = math.degrees(math.atan2(
+                    2.0 * (qw * qx + qy * qz),
+                    1.0 - 2.0 * (qx * qx + qy * qy),
+                ))
+                sin_pitch = 2.0 * (qw * qy - qz * qx)
+                latest["pitch"] = math.degrees(math.asin(max(-1.0, min(1.0, sin_pitch))))
 
         alt = self.current_pos["alt"]
         lat, lon = self.current_pos["lat"], self.current_pos["lon"]
@@ -507,6 +519,9 @@ class Bridge:
                     behavior=behavior_tracker.get(),
                     mode=system_status["flight_mode"],
                     armed=system_status["armed"],
+                    roll=latest.get("roll"),
+                    pitch=latest.get("pitch"),
+                    autopilot="px4",
                     battery=latest.get("battery"),
                     gps=latest.get("gps"),
                 )))
@@ -517,10 +532,12 @@ class Bridge:
             return
 
         if topic == "/mavros/state":
+            was_armed = bool(system_status["armed"])
             system_status["flight_mode"] = str(msg.get("mode", "UNKNOWN")).upper()
             system_status["armed"] = bool(msg.get("armed", False))
             if not system_status["armed"]:
-                behavior_tracker.set(BEHAVIOR_IDLE)
+                if was_armed:
+                    behavior_tracker.set(BEHAVIOR_IDLE)
             else:
                 behavior_tracker.observe_mode(system_status["flight_mode"], guided_modes=GUIDED_MODES, auto_modes=AUTO_MODES)
 
@@ -544,7 +561,9 @@ class Bridge:
             except json.JSONDecodeError:
                 continue
 
-            command = payload.get("command", payload)
+            if not isinstance(payload, dict) or payload.get("op") != "command" or payload.get("vehicle_id") != vehicle_id:
+                continue
+            command = payload.get("command")
             if not isinstance(command, dict):
                 continue
 

@@ -1876,7 +1876,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         />
       )}
 
-      {activeTab === "map" && hudVehicleId && vehicles[hudVehicleId] && (
+      {hudVehicleId && vehicles[hudVehicleId] && (
         <HudWindow vehicle={vehicles[hudVehicleId]} onClose={() => setHudVehicleId(null)} />
       )}
 

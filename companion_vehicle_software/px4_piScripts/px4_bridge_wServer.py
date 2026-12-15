@@ -148,6 +148,11 @@ LOG_CHUNK_BYTES = 90  # MAVLink LOG_DATA payload size
 LOG_CHUNK_MAX_RETRIES = 8
 _armed_state = False
 
+
+def _is_autopilot_heartbeat(msg) -> bool:
+    return getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID) != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+
+
 # --- CONFIG MANAGEMENT & WEB SERVER ---
 
 def load_config() -> dict:
@@ -1056,9 +1061,9 @@ async def telemetry_loop(current_config: dict) -> None:
         master = mavutil.mavlink_connection(mavlink_url, baud=mavlink_baud)
         
         msg = None
-        while not msg:
+        while not msg or not _is_autopilot_heartbeat(msg):
             msg = master.recv_match(type='HEARTBEAT', blocking=False)
-            if not msg:
+            if not msg or not _is_autopilot_heartbeat(msg):
                 await asyncio.sleep(0.5)
                 
         system_status["cube_connected"] = True
@@ -1106,8 +1111,13 @@ async def telemetry_loop(current_config: dict) -> None:
                     response = await asyncio.wait_for(ws.recv(), timeout=0.01)
                     try:
                         server_msg = json.loads(response)
-                        if server_msg.get("op") == "command" and server_msg.get("vehicle_id") == vehicle_id:
-                            command_data = server_msg.get("command", {})
+                        if (
+                            isinstance(server_msg, dict)
+                            and server_msg.get("op") == "command"
+                            and server_msg.get("vehicle_id") == vehicle_id
+                            and isinstance(server_msg.get("command"), dict)
+                        ):
+                            command_data = server_msg["command"]
                             cmd_type = command_data.get("type")
 
                             if cmd_type not in ("ship_relative_trajectory", "rtcm_data"):
@@ -1185,18 +1195,21 @@ async def telemetry_loop(current_config: dict) -> None:
             for msg in msgs:
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
+                    if not _is_autopilot_heartbeat(msg):
+                        continue
                     system_status["last_hb_time"] = now
                     armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                     # if _armed_state and not armed:
                     #     print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
                     #     threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
+                    was_armed = _armed_state
                     _armed_state = armed
                     try:
                         system_status["flight_mode"] = get_px4_mode(msg.custom_mode)
                     except Exception: pass
-                    if not armed:
+                    if was_armed and not armed:
                         behavior_tracker.set(BEHAVIOR_IDLE)
-                    else:
+                    elif armed:
                         behavior_tracker.observe_mode(system_status["flight_mode"], guided_modes=("OFFBOARD", "AUTO.TAKEOFF", "AUTO.LAND"), auto_modes=("AUTO.MISSION", "AUTO"))
                 elif msg_type == "COMMAND_ACK":
                     if msg.command in (

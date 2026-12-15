@@ -119,6 +119,7 @@ _land_step_guided_forced = False
 _landed_state = 0  # MAV_LANDED_STATE_UNDEFINED until EXTENDED_SYS_STATE arrives
 _land_touchdown_since: float | None = None
 _land_touchdown_sent = False
+_attitude_deg: dict[str, float | None] = {"roll": None, "pitch": None}
 
 # --- FLIGHT LOG DOWNLOAD ---
 LOG_DIR = Path(os.getenv("LOG_DOWNLOAD_DIR", "flight_logs"))
@@ -424,6 +425,11 @@ def _ui_ws_url(base_url: str) -> str:
 def _update_vehicle_state(lat: float, lon: float, alt: float, heading: float | None) -> None:
     with _vehicle_state_lock:
         _vehicle_state.update({"lat": lat, "lon": lon, "alt": alt, "heading_deg": heading, "stamp": time.time()})
+
+
+def _is_autopilot_heartbeat(msg) -> bool:
+    return getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID) != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+
 
 def _capture_sar_telemetry(msg) -> None:
     heading_raw = getattr(msg, "hdg", None)
@@ -828,9 +834,9 @@ async def telemetry_loop(current_config: dict) -> None:
         
         # Non-blocking heartbeat loop
         msg = None
-        while not msg:
+        while not msg or not _is_autopilot_heartbeat(msg):
             msg = master.recv_match(type='HEARTBEAT', blocking=False)
-            if not msg:
+            if not msg or not _is_autopilot_heartbeat(msg):
                 await asyncio.sleep(0.5)
                 
         system_status["cube_connected"] = True
@@ -851,6 +857,7 @@ async def telemetry_loop(current_config: dict) -> None:
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, int(1e6 / 2), 0, 0, 0, 0, 0)
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, int(1e6 / 2), 0, 0, 0, 0, 0)
         master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_GPS2_RAW, int(1e6 / 2), 0, 0, 0, 0, 0)
+        master.mav.command_long_send(master.target_system, master.target_component, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, int(1e6 / 10), 0, 0, 0, 0, 0)
 
         # Non-blocking WebSocket state variables
         ws_last_connect_attempt = 0.0
@@ -959,7 +966,7 @@ async def telemetry_loop(current_config: dict) -> None:
             # Drain the buffer each tick so HEARTBEAT isn't stuck behind a backlog.
             msgs = []
             while not mission_busy and len(msgs) < 50:
-                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE"], blocking=False)
+                m = master.recv_match(type=["GLOBAL_POSITION_INT", "HEARTBEAT", "GPS_RAW_INT", "GPS2_RAW", "EXTENDED_SYS_STATE", "ATTITUDE"], blocking=False)
                 if m is None:
                     break
                 msgs.append(m)
@@ -967,8 +974,11 @@ async def telemetry_loop(current_config: dict) -> None:
             for msg in msgs:
                 msg_type = msg.get_type()
                 if msg_type == "HEARTBEAT":
+                    if not _is_autopilot_heartbeat(msg):
+                        continue
                     system_status["last_hb_time"] = now
                     armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    was_armed = _armed_state
                     # if _armed_state and not armed:
                     #     print(f"[LOG] {vehicle_id} disarmed; auto-downloading flight log...")
                     #     threading.Thread(target=_download_latest_dataflash_log, args=(master, vehicle_id), daemon=True).start()
@@ -977,7 +987,8 @@ async def telemetry_loop(current_config: dict) -> None:
                         system_status["flight_mode"] = master.flightmode
                     except Exception: pass
                     if not armed:
-                        behavior_tracker.set(BEHAVIOR_IDLE)
+                        if was_armed:
+                            behavior_tracker.set(BEHAVIOR_IDLE)
                     else:
                         behavior_tracker.observe_mode(system_status["flight_mode"])
                 elif msg_type in ("GPS_RAW_INT", "GPS2_RAW"):
@@ -985,7 +996,7 @@ async def telemetry_loop(current_config: dict) -> None:
                     system_status["satellites"] = getattr(msg, "satellites_visible", 0)
                     if ws is not None:
                         try:
-                            await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
+                            await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, autopilot="ardupilot", behavior=behavior_tracker.get(), gps=gps_block_from_mavlink(msg))))
                         except Exception: pass
                 elif msg_type == "GLOBAL_POSITION_INT":
                     lat, lon, alt = msg.lat / 1e7, msg.lon / 1e7, msg.relative_alt / 1000.0
@@ -993,6 +1004,9 @@ async def telemetry_loop(current_config: dict) -> None:
                     heading = (heading_raw / 100.0) if heading_raw is not None and heading_raw != 65535 else None
                     _update_vehicle_state(lat, lon, alt, heading)
                     telemetry_sample = (lat, lon, alt, heading)
+                elif msg_type == "ATTITUDE":
+                    _attitude_deg["roll"] = math.degrees(msg.roll)
+                    _attitude_deg["pitch"] = math.degrees(msg.pitch)
                 elif msg_type == "EXTENDED_SYS_STATE":
                     _landed_state = msg.landed_state
 
@@ -1005,7 +1019,7 @@ async def telemetry_loop(current_config: dict) -> None:
                 try:
                     if telemetry_sample is not None and (now - last_send_time) >= (1.0 / send_hz):
                         lat, lon, alt, heading = telemetry_sample
-                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state)))
+                        await ws.send(json.dumps(build_telemetry(vehicle_id, VEHICLE_TYPE, latitude=lat, longitude=lon, altitude=alt, heading=heading, roll=_attitude_deg["roll"], pitch=_attitude_deg["pitch"], behavior=behavior_tracker.get(), mode=system_status["flight_mode"], armed=_armed_state, autopilot="ardupilot")))
                         last_send_time = now
 
                     if now - last_video_send_time >= 60.0:

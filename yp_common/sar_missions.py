@@ -613,6 +613,7 @@ def stream_waypoints_guided(
     wp_resend_interval_s: float = 2.0,
     stop_event: Optional = None,
     telemetry_callback: Optional[Callable[[object], None]] = None,
+    surface_vehicle: Optional[bool] = None,
 ) -> bool:
     """
     Stream waypoints one at a time in GUIDED mode (chasing-the-carrot pattern).
@@ -628,15 +629,16 @@ def stream_waypoints_guided(
         than a full grid upload), waits until the vehicle reaches cruise
         altitude, then switches to GUIDED and streams the waypoints.
 
-    For surface vehicles (include_takeoff=False):
-        Arms in GUIDED mode and streams waypoints directly — no mission upload
-        is needed at all.
+    For surface vehicles (surface_vehicle=True) or already-airborne UAVs
+    (include_takeoff=False, surface_vehicle=False):
+        Switches to GUIDED mode (arms if needed) and streams waypoints directly
+        without uploading a takeoff mission.
     """
     if not waypoints:
         logger.error("stream_waypoints_guided: no waypoints provided")
         return False
 
-    is_surface = not include_takeoff
+    is_surface = (not include_takeoff) if surface_vehicle is None else bool(surface_vehicle)
 
     def _send_wp(lat: float, lon: float, alt: float) -> None:
         master.mav.set_position_target_global_int_send(
@@ -652,15 +654,21 @@ def stream_waypoints_guided(
         )
 
     def _get_pos():
-        """Poll for GLOBAL_POSITION_INT, return (lat, lon, rel_alt_m) or Nones."""
-        for _ in range(5):
-            msg = master.recv_match(type="GLOBAL_POSITION_INT", blocking=True, timeout=0.5)
-            if msg:
-                if telemetry_callback is not None:
-                    try:
-                        telemetry_callback(msg)
-                    except Exception as exc:
-                        logger.debug(f"Streaming telemetry callback error: {exc}")
+        """Poll for GLOBAL_POSITION_INT (and forward other telemetry), return (lat, lon, rel_alt_m) or Nones."""
+        for _ in range(15):
+            msg = master.recv_match(
+                type=["GLOBAL_POSITION_INT", "ATTITUDE", "GPS_RAW_INT", "GPS2_RAW", "HEARTBEAT", "EXTENDED_SYS_STATE"],
+                blocking=True,
+                timeout=0.5,
+            )
+            if not msg:
+                continue
+            if telemetry_callback is not None:
+                try:
+                    telemetry_callback(msg)
+                except Exception as exc:
+                    logger.debug(f"Streaming telemetry callback error: {exc}")
+            if msg.get_type() == "GLOBAL_POSITION_INT":
                 return msg.lat / 1e7, msg.lon / 1e7, msg.relative_alt / 1000.0
         return None, None, None
 
@@ -796,6 +804,7 @@ def execute_search_grid_streaming(
     arrival_radius_m: float = 10.0,
     stop_event: Optional = None,
     telemetry_callback: Optional[Callable[[object], None]] = None,
+    surface_vehicle: Optional[bool] = None,
 ) -> bool:
     """
     Streaming version of execute_search_grid.  Generates the lawnmower pattern
@@ -819,6 +828,7 @@ def execute_search_grid_streaming(
         arrival_radius_m=arrival_radius_m,
         stop_event=stop_event,
         telemetry_callback=telemetry_callback,
+        surface_vehicle=surface_vehicle,
     )
 
 
@@ -834,6 +844,7 @@ def execute_mob_search_streaming(
     arrival_radius_m: float = 10.0,
     stop_event: Optional = None,
     telemetry_callback: Optional[Callable[[object], None]] = None,
+    surface_vehicle: Optional[bool] = None,
 ) -> bool:
     """
     Streaming version of execute_mob_search.  Generates MOB waypoints then
@@ -872,4 +883,5 @@ def execute_mob_search_streaming(
         arrival_radius_m=arrival_radius_m,
         stop_event=stop_event,
         telemetry_callback=telemetry_callback,
+        surface_vehicle=surface_vehicle,
     )

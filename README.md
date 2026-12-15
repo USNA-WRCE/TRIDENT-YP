@@ -399,6 +399,17 @@ The other standalone bridge utilities are:
 - `companion_vehicle_software/umaa_piScripts/umaa_bridge_wServer.py`: UMAA bridge with local configuration, restart controls, and diagnostics on port `8082`.
 - `companion_vehicle_software/blueboat_piScripts/simplified_bridge.py`: Minimal MAVLink-to-YP telemetry bridge example.
 
+Full GCS-connected bridges use the vehicle-addressed command envelope (`op`,
+`vehicle_id`, `source`, and `command`). MAVLink and MAVROS bridges use the
+shared telemetry/event builders; adapters such as UMAA retain their
+topic-oriented telemetry shape. ArduPilot and PX4 bridges identify their
+autopilot and publish available attitude, armed, mode, behavior, and GPS
+fields; MAVROS bridges derive roll and pitch from the IMU orientation topic.
+The control actions remain vehicle-specific: for example, fixed-wing does not
+support moving-deck landing, and the CHCNAV, UMAA, and MAVROS adapters use their
+own mode/setpoint mechanisms. The minimal telemetry examples and UMAA RTI
+backend scaffold are not full command-parity implementations.
+
 The ArduPilot and BlueBoat `*_wServer.py` companion bridges automatically request the most recently closed DataFlash log when the vehicle disarms. They save `.bin` files on the companion host and list/serve them from the bridge's local web interface; this is separate from the server's InfluxDB JSONL export. Keep the companion host's `flight_logs/` directory and downloaded files managed according to the vehicle's storage policy.
 
 ## Commanding and mission planning
