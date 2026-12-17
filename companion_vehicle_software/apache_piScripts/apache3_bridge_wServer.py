@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import sar_missions
+from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from RTK_Depth_reader import parse_chcgd, verify_checksum
 from yp_common.geometry import (
     destination_point as _destination_point,
@@ -1319,7 +1320,14 @@ async def telemetry_loop(current_config: dict) -> None:
                             elif cmd_type == "search_grid":
                                 await _stop_active_controller()
                                 wps_tuples: list[tuple[float, float]] = []
-                                if command_data.get("lat") is not None and command_data.get("lon") is not None:
+                                if is_bounded_search(command_data):
+                                    try:
+                                        wps_tuples = [(lat, lon) for lat, lon, _ in bounded_search_waypoints(command_data, 0.0)]
+                                    except (TypeError, ValueError) as exc:
+                                        print(f"[SAR] Bounded search rejected: {exc}")
+                                        behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
+                                        continue
+                                elif command_data.get("lat") is not None and command_data.get("lon") is not None:
                                     wps_tuples = _generate_search_grid_waypoints(
                                         center_lat=float(command_data["lat"]),
                                         center_lon=float(command_data["lon"]),

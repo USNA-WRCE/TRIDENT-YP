@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from typing import Any, Optional
 
+from yp_common.search_area import calculate_search_area_waypoints
+
 MAX_MISSION_WAYPOINTS = 500
 MAX_SPEED_MS = 50.0
 
@@ -197,7 +199,7 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
 
     if cmd_type == "search_grid":
         lat, lon = _lat_lon(raw.get("lat"), raw.get("lon"), "")
-        return {
+        command = {
             "type": cmd_type,
             "lat": lat,
             "lon": lon,
@@ -205,6 +207,19 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
             "swath_m": _number(raw.get("swath_m", 20.0), "swath_m", minimum=1.0, maximum=1000.0),
             "altitude_m": _number(raw.get("altitude_m", 30.0), "altitude_m", minimum=0.0, maximum=20000.0),
         }
+        if "search_bounds" in raw or "search_pattern" in raw or "bearing_deg" in raw:
+            bounds = raw.get("search_bounds")
+            if not isinstance(bounds, dict):
+                raise CommandValidationError("search_bounds must be an object")
+            bounds = {key: _number(bounds.get(key), f"search_bounds.{key}") for key in ("south", "west", "north", "east")}
+            pattern = raw.get("search_pattern")
+            bearing = _number(raw.get("bearing_deg", 0.0), "bearing_deg")
+            try:
+                calculate_search_area_waypoints(**bounds, swath_m=command["swath_m"], altitude_m=command["altitude_m"], pattern=pattern, bearing_deg=bearing)
+            except ValueError as exc:
+                raise CommandValidationError(str(exc)) from exc
+            command.update(search_bounds=bounds, search_pattern=pattern, bearing_deg=bearing)
+        return command
 
     if cmd_type == "takeoff":
         return {"type": cmd_type, "altitude_m": _number(raw.get("altitude_m", 15.0), "altitude_m", minimum=1.0, maximum=20000.0)}

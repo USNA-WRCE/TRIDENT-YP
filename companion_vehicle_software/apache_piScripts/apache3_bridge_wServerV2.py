@@ -14,6 +14,7 @@ from pymavlink import mavutil
 import websockets
 
 import sar_missions
+from yp_common.search_commands import is_bounded_search
 from yp_common.telemetry import (
     BEHAVIOR_IDLE,
     BEHAVIOR_RETURN_TO_BOAT,
@@ -759,6 +760,10 @@ async def telemetry_loop(current_config: dict) -> None:
                                     ).start()
 
                             elif cmd_type == "search_grid":
+                                if is_bounded_search(command_data):
+                                    print("[SAR] Bounded search rejected: Apache V2 does not support streaming search waypoints.")
+                                    behavior_tracker.finish(behavior_for_command("search_grid"))
+                                    continue
                                 grid_wps = command_data.get("waypoints", [])
                                 if grid_wps:
                                     wps_tuples = [(float(pt[0]), float(pt[1])) for pt in grid_wps if len(pt) >= 2]

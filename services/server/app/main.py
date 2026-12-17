@@ -68,6 +68,7 @@ from app.voice_synthesis import (
 # Import deconfliction module
 from app.deconfliction import DeconflictionEngine, MISSION_PRIORITY, DEFAULT_DECONFLICT_RADIUS_M
 from yp_common import direct_control as _direct_control
+from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from yp_common.geometry import bearing_degrees as _bearing_degrees
 from yp_common.landing import LandStepController
 from yp_common.telemetry import (
@@ -826,6 +827,7 @@ async def _run_mavlink_bridge(
     io_thread: Optional[threading.Thread] = None
     _stop = threading.Event()
     _sar_stop_event = threading.Event()
+    _sar_lock = threading.Lock()
     _inbound: _stdlib_queue.Queue[tuple[str, Any, float]] = _stdlib_queue.Queue(maxsize=500)
     _outbound: _stdlib_queue.Queue[dict[str, Any]] = _stdlib_queue.Queue(maxsize=100)
 
@@ -1083,6 +1085,8 @@ async def _run_mavlink_bridge(
                     payload = cmd_queue.get_nowait()
                     queued_commands_processed += 1
                     cmd_type = payload.get("command", {}).get("type")
+                    if cmd_type != "rtcm_data":
+                        _sar_stop_event.set()
                     if _sitl_command_cancels_ship_relative(cmd_type):
                         try:
                             _outbound.put_nowait({"command": {"type": "_cancel_ship_relative"}})
@@ -1093,10 +1097,11 @@ async def _run_mavlink_bridge(
                         print(f"[SITL][SAR] Cancel requested for {vehicle_id}")
                         continue
                     if cmd_type in ("search_grid", "mob"):
+                        _sar_stop_event.set()
                         # SAR missions need exclusive MAVLink access; run in a
                         # dedicated thread and signal the IO thread to pause.
                         _loop = asyncio.get_event_loop()
-                        expected_behavior, expected_version = _sitl_behavior_snapshot(vehicle_id)
+                        expected_behavior, expected_version = payload.get("_sitl_behavior", _sitl_behavior_snapshot(vehicle_id))
 
                         def _forward_sar_telemetry(msg: Any) -> None:
                             try:
@@ -1109,20 +1114,24 @@ async def _run_mavlink_bridge(
                             behavior: str = expected_behavior,
                             version: int = expected_version,
                         ) -> None:
-                            _sar_stop_event.clear()
-                            _sar_active.set()
-                            try:
-                                _execute_sar_command(
-                                    master,
-                                    p,
-                                    telemetry_callback=_forward_sar_telemetry,
-                                    stop_event=_sar_stop_event,
-                                )
-                            except Exception as exc:
-                                print(f"[SITL][SAR] Unhandled error: {exc}")
-                            finally:
-                                _sar_active.clear()
-                                _finish_sitl_behavior(vehicle_id, behavior, version)
+                            with _sar_lock:
+                                if _sitl_behavior_snapshot(vehicle_id) != (behavior, version):
+                                    return
+                                _sar_stop_event.clear()
+                                _sar_active.set()
+                                try:
+                                    _execute_sar_command(
+                                        master,
+                                        p,
+                                        telemetry_callback=_forward_sar_telemetry,
+                                        stop_event=_sar_stop_event,
+                                        surface_vehicle=info.get("vehicle_type") in ("usv", "ugv"),
+                                    )
+                                except Exception as exc:
+                                    print(f"[SITL][SAR] Unhandled error: {exc}")
+                                finally:
+                                    _sar_active.clear()
+                                    _finish_sitl_behavior(vehicle_id, behavior, version)
                         threading.Thread(target=_run_sar, daemon=True).start()
                     else:
                         _outbound.put_nowait(payload)
@@ -1245,6 +1254,7 @@ def _execute_sar_command(
     cmd_payload: dict[str, Any],
     telemetry_callback: Optional[Callable[[Any], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    surface_vehicle: bool = False,
 ) -> None:
     """Blocking: run a SAR mission (search_grid or mob) in the calling thread.
 
@@ -1258,6 +1268,21 @@ def _execute_sar_command(
     cmd_type = command.get("type")
 
     if cmd_type == "search_grid":
+        if is_bounded_search(command):
+            try:
+                waypoints = bounded_search_waypoints(command, 0.0 if surface_vehicle else None)
+            except (ValueError, TypeError) as exc:
+                print(f"[SITL][SAR] Invalid bounded search: {exc}")
+                return
+            ok = _sar_missions.stream_waypoints_guided(
+                master, waypoints, include_takeoff=not surface_vehicle,
+                takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS,
+                force_arm=not surface_vehicle,
+                arrival_radius_m=10.0, stop_event=stop_event, telemetry_callback=telemetry_callback,
+                surface_vehicle=surface_vehicle, guided_takeoff=True,
+            )
+            print(f"[SITL][SAR] Bounded search {'COMPLETE' if ok else 'FAILED'}")
+            return
         lat = command.get("lat")
         lon = command.get("lon")
         grid_size_m = float(command.get("grid_size_m", 200))
@@ -2545,6 +2570,12 @@ async def ui_ws(websocket: WebSocket, token: Optional[str] = None) -> None:
                         "command_type": cmd_type
                     })
                     continue
+                if cmd_type == "search_grid" and is_bounded_search(command):
+                    try:
+                        command = normalize_api_command(command)
+                    except CommandValidationError as error:
+                        await websocket.send_json({"error": str(error), "command_type": cmd_type})
+                        continue
                 if cmd_type == "ship_relative_circle":
                     try:
                         command = normalize_api_command(command)
@@ -3359,6 +3390,8 @@ def _compute_sar_waypoints(command: dict[str, Any]) -> list[list[float]]:
     cmd_type = command.get("type")
     try:
         if cmd_type == "search_grid":
+            if is_bounded_search(command):
+                return [list(wp) for wp in bounded_search_waypoints(command)]
             lat = command.get("lat")
             lon = command.get("lon")
             if lat is None or lon is None:
@@ -3398,6 +3431,8 @@ async def route_command(
         return None
 
     cmd_type = command.get("type")
+    if cmd_type == "search_grid" and is_bounded_search(command):
+        command = normalize_api_command(command)
     is_temporary_avoidance = source == "deconfliction"
 
     # A new operational task supersedes a previously published mission route.
@@ -3555,6 +3590,9 @@ async def _dispatch_vehicle_command(
         behavior = _behavior_for_command(command.get("type"), source)
         if behavior:
             _set_sitl_behavior(vehicle_id, behavior)
+        sitl_behavior = _sitl_behavior_snapshot(vehicle_id)
+    else:
+        sitl_behavior = None
     payload = {
         "op": "command",
         "command_id": uuid.uuid4().hex,
@@ -3567,7 +3605,7 @@ async def _dispatch_vehicle_command(
         payload["issued_by"] = issued_by
     queue = vehicle_queues.get(vehicle_id)
     if queue:
-        await queue.put(payload)
+        await queue.put({**payload, "_sitl_behavior": sitl_behavior} if sitl_behavior is not None else payload)
         payload["delivered"] = True
     else:
         payload["delivered"] = False

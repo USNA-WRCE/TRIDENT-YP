@@ -14,6 +14,7 @@ from pymavlink import mavutil
 import websockets
 
 import sar_missions
+from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from yp_common.geometry import (
     bearing_degrees as _bearing_degrees,
     destination_point as _destination_point,
@@ -96,6 +97,7 @@ SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
 
 _sar_mission_lock = threading.Lock()
+_sar_generation = 0
 behavior_tracker = BehaviorTracker(on_change=lambda behavior: system_status.__setitem__("behavior", behavior))
 _sar_stop_event = threading.Event()
 _sar_telemetry_lock = threading.Lock()
@@ -682,6 +684,30 @@ def disarm_vehicle(master) -> None:
 
 # --- SAR MISSIONS THREAD TARGETS ---
 
+def _run_bounded_search(master, command: dict, generation: int) -> None:
+    is_surface = VEHICLE_TYPE in ("usv", "ugv")
+    if generation != _sar_generation:
+        return
+    _stop_sar_mission()
+    with _sar_mission_lock:
+        if generation != _sar_generation or behavior_tracker.get() != BEHAVIOR_SEARCH_GRID:
+            return
+        _sar_stop_event.clear()
+        try:
+            waypoints = bounded_search_waypoints(command, 0.0 if is_surface else None)
+            sar_missions.stream_waypoints_guided(
+                master, waypoints, include_takeoff=SAR_INCLUDE_TAKEOFF and not _armed_state and not is_surface,
+                takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS,
+                force_arm=SAR_INCLUDE_TAKEOFF and not _armed_state and not is_surface,
+                arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event,
+                telemetry_callback=_capture_sar_telemetry, surface_vehicle=is_surface, guided_takeoff=True,
+            )
+        except Exception as exc:
+            print(f"[SAR] Bounded search rejected or failed: {exc}")
+        finally:
+            if generation == _sar_generation and not _sar_stop_event.is_set():
+                behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
+
 def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m: float, altitude_m: float) -> None:
     is_surface = VEHICLE_TYPE in ("usv", "ugv")
     if is_surface: altitude_m = 0.0
@@ -846,7 +872,7 @@ def _run_mission_plan(master, waypoints: list, auto_arm_start: bool, force_guide
 # --- MAIN TELEMETRY LOOP ---
 
 async def telemetry_loop(current_config: dict) -> None:
-    global VEHICLE_TYPE, SAR_INCLUDE_TAKEOFF, _landed_state, _armed_state, _pending_gps_block
+    global VEHICLE_TYPE, SAR_INCLUDE_TAKEOFF, _landed_state, _armed_state, _pending_gps_block, _sar_generation
 
     vehicle_id = current_config["vehicle_id"]
     server_ws_url = current_config["server_ws_url"]
@@ -931,6 +957,7 @@ async def telemetry_loop(current_config: dict) -> None:
                                 _stop_ship_relative_mission()
 
                             if cmd_type != "rtcm_data":
+                                _sar_generation += 1
                                 _sar_stop_event.set()
                                 behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
 
@@ -942,6 +969,8 @@ async def telemetry_loop(current_config: dict) -> None:
                                     await ws.send(json.dumps(build_event(vehicle_id, VEHICLE_TYPE, EVENT_LAND_ON_BOAT_TOUCHDOWN)))
                             elif cmd_type == "waypoint" and None not in (command_data.get("target", {}).get("latitude"), command_data.get("target", {}).get("longitude"), command_data.get("target", {}).get("altitude")):
                                 goto_waypoint(master, command_data["target"]["latitude"], command_data["target"]["longitude"], command_data["target"]["altitude"], force_guided=(True if server_msg.get("source") != "rtb_follow" else _rtb_waypoint_should_force_guided()))
+                            elif cmd_type == "search_grid" and is_bounded_search(command_data):
+                                threading.Thread(target=_run_bounded_search, args=(master, command_data, _sar_generation), daemon=True).start()
                             elif cmd_type == "search_grid" and None not in (command_data.get("lat"), command_data.get("lon")):
                                 threading.Thread(target=_run_search_grid, args=(master, float(command_data["lat"]), float(command_data["lon"]), float(command_data.get("grid_size_m", 200)), float(command_data.get("swath_m", 20)), float(command_data.get("altitude_m", 30))), daemon=True).start()
                             elif cmd_type == "mob" and len(command_data.get("track_points", [])) >= 2:

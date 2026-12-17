@@ -13,6 +13,8 @@ python3 companion_vehicle_software/bundle_bridge.py arducopter /tmp/arducopter_b
 python3 companion_vehicle_software/bundle_bridge.py arduplane /tmp/arduplane_bridge
 python3 companion_vehicle_software/bundle_bridge.py blueboat /tmp/blueboat_bridge
 python3 companion_vehicle_software/bundle_bridge.py apache /tmp/apache_bridge
+python3 companion_vehicle_software/bundle_bridge.py px4 /tmp/px4_bridge
+python3 companion_vehicle_software/bundle_bridge.py mavros /tmp/mavros_bridge
 python3 companion_vehicle_software/bundle_bridge.py umaa /tmp/umaa_bridge
 ```
 
@@ -27,6 +29,12 @@ without the shared package is no longer sufficient. Make code changes in the
 repository and rebuild the bundle to keep deployments consistent. Bundling
 requires a new destination directory so an existing Pi configuration is never
 overwritten by accident.
+
+Bounded search uses guided or offboard waypoint tracking without uploading a
+mission. ArduPlane, Apache V2, the lightweight PX4 MAVROS service, and UMAA do
+not support bounded search and reject it. ArduPlane's minimum swath constraint
+still applies to its legacy searches. A server delivery acknowledgement does
+not confirm that a bridge accepted or executed a command; check bridge logs.
 
 The Apache bridge reads corrected water depth from the CHCNAV hydrographic TCP
 stream independently of MAVLink. The default endpoint is `192.168.53.254:30001`;

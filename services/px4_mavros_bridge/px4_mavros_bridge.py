@@ -11,6 +11,7 @@ from typing import Any
 import websockets
 
 from yp_common.geometry import distance_m
+from yp_common.search_commands import is_bounded_search
 from yp_common.telemetry import (
     BEHAVIOR_ABSOLUTE_MISSION,
     BEHAVIOR_IDLE,
@@ -193,6 +194,9 @@ class Bridge:
                 continue
             command = payload.get("command")
             if not isinstance(command, dict):
+                continue
+            if command.get("type") == "search_grid" and is_bounded_search(command):
+                print("[SAR] Bounded search rejected: PX4 MAVROS bridge does not support sequential search streaming.")
                 continue
             if payload.get("op") == "command" and command.get("type") != "rtcm_data":
                 self.behavior_tracker.set(behavior_for_command(command.get("type"), payload.get("source")))

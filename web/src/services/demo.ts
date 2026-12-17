@@ -1,5 +1,6 @@
 import { bearingDegrees, destinationPoint, haversineMeters, localToGlobalWaypoint } from "../utils/geo";
 import type { Command, Vehicle, VehicleType } from "../types";
+import { searchAreaWaypoints } from "../utils/searchArea";
 
 export interface DemoMessagePayload {
   op: "telemetry";
@@ -101,7 +102,7 @@ export function stepDemoVehicle(vehicle: DemoVehicle, dt: number, stamp: number,
   const distance = haversineMeters(vehicle.lat, vehicle.lon, vehicle.target.latitude, vehicle.target.longitude);
   if (distance < Math.max(3, vehicle.speed * dt * 2)) {
     if (vehicle.mode === "rtb") vehicle.target = yp ? sternTargetForYp(yp, vehicle) : vehicle.target;
-    else if (vehicle.mode === "mission_plan") {
+    else if (vehicle.mode === "mission_plan" || (vehicle.mode === "search_grid" && vehicle.manualWaypoint)) {
       const nextWaypoint = vehicle.missionWaypoints.shift();
       if (nextWaypoint) vehicle.target = nextWaypoint;
       else vehicle.mode = "hold";
@@ -171,7 +172,12 @@ export function handleDemoCommand(vehicles: DemoVehicle[], vehicleId: string, co
     vehicle.shipRelativeWaypoints = [];
     vehicle.shipRelativeShipId = undefined;
     vehicle.targetYawDeg = undefined;
-    if (command.lat !== undefined && command.lon !== undefined) {
+    if (command.type === "search_grid" && command.search_bounds && command.search_pattern) {
+      const altitude = vehicle.vehicle_type === "usv" || vehicle.vehicle_type === "ugv" ? 0 : command.altitude_m ?? vehicle.alt;
+      const waypoints = searchAreaWaypoints(command.search_bounds, command.swath_m ?? 20, command.search_pattern, command.bearing_deg ?? 0).map(([latitude, longitude]) => ({ latitude, longitude, altitude }));
+      const [first, ...remaining] = waypoints;
+      if (first) { vehicle.manualWaypoint = true; vehicle.target = first; vehicle.missionWaypoints = remaining; }
+    } else if (command.lat !== undefined && command.lon !== undefined) {
       vehicle.target = { latitude: command.lat, longitude: command.lon, altitude: command.altitude_m ?? vehicle.alt };
     }
   }

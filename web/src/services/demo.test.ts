@@ -61,6 +61,22 @@ describe("hardware-free telemetry and commands", () => {
     expect(demoVehicleSnapshot(vehicle).behavior).toBe("idle");
   });
 
+  it("tracks bounded search waypoints in demo mode", () => {
+    const vehicles = createDemoVehicles();
+    const vehicle = vehicles[1];
+    handleDemoCommand(vehicles, vehicle.vehicle_id, {
+      type: "search_grid", search_bounds: { south: vehicle.lat, west: vehicle.lon, north: vehicle.lat + 0.001, east: vehicle.lon + 0.001 }, search_pattern: "spiral", swath_m: 20, altitude_m: 30,
+    });
+    expect(vehicle.mode).toBe("search_grid");
+    expect(vehicle.manualWaypoint).toBe(true);
+    expect(vehicle.missionWaypoints.length).toBeGreaterThan(1);
+    const next = vehicle.missionWaypoints[0];
+    vehicle.lat = vehicle.target.latitude;
+    vehicle.lon = vehicle.target.longitude;
+    stepDemoVehicle(vehicle, 0.2, 1, vehicles);
+    expect(vehicle.target).toEqual(next);
+  });
+
   it("keeps the RTB target following the moving mother ship", () => {
     const vehicles = createDemoVehicles();
     const [yp, vehicle] = vehicles;
