@@ -1,6 +1,7 @@
 import type { Command } from "./types";
 
 export interface ServerSettings {
+  cesium_ion_configured?: boolean;
   message_retention_seconds: number;
   message_cleanup_interval_seconds: number;
   influx_max_write_hz: number;

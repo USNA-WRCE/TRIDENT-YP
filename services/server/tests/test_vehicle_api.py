@@ -238,6 +238,7 @@ class VehicleAPITests(DatabaseTestCase):
                 overlay = ui.receive_json()
                 self.assertEqual(overlay["op"], "waypoint_overlay")
                 self.assertEqual(overlay["waypoint"]["latitude"], 38.91)
+                self.assertEqual(overlay["waypoint"]["altitude"], 1.5)
                 ui_ack = ui.receive_json()
                 self.assertEqual(ui_ack["command_id"], body["ack"]["command_id"])
                 self.assertEqual(ui_ack["issued_by"], "svc-script")
@@ -255,11 +256,37 @@ class VehicleAPITests(DatabaseTestCase):
                 ui.receive_json()
                 response = self.client.post("/api/vehicles/uav-01/command", headers=headers, json={
                     "type": "mission_plan",
-                    "waypoints": [{"latitude": 38.9, "longitude": -76.4, "altitude": 20}, {"latitude": 38.91, "longitude": -76.4, "altitude": 20}],
+                    "waypoints": [
+                        {"latitude": 38.9, "longitude": -76.4, "altitude": 20},
+                        {"latitude": 38.91, "longitude": -76.4, "altitude": 0},
+                        {"latitude": 38.92, "longitude": -76.4, "altitude": -8},
+                    ],
                 })
                 self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(ui.receive_json()["op"], "mission_plan_overlay")
+                overlay = ui.receive_json()
+                self.assertEqual(overlay["op"], "mission_plan_overlay")
+                expected = [[38.9, -76.4, 20], [38.91, -76.4, 0], [38.92, -76.4, -8]]
+                self.assertEqual(overlay["waypoints"], expected)
+                with self.client.websocket_connect("/ws/ui") as late_ui:
+                    self.assertEqual(late_ui.receive_json()["mission_plans"]["uav-01"], expected)
         self.assertIn("uav-01", main.shared_mission_plans)
+
+    def test_ui_overlays_allow_missing_altitude(self):
+        with self.client.websocket_connect("/ws/ui") as ui:
+            ui.receive_json()
+            ui.send_json({"op": "command", "vehicle_id": "uav-01", "command": {
+                "type": "mission_plan", "waypoints": [
+                    {"latitude": 38.9, "longitude": -76.4},
+                    {"latitude": 38.91, "longitude": -76.4, "altitude": None},
+                ],
+            }})
+            self.assertEqual(ui.receive_json()["waypoints"], [[38.9, -76.4], [38.91, -76.4]])
+            ui.receive_json()
+            ui.send_json({"op": "command", "vehicle_id": "uav-01", "command": {
+                "type": "waypoint", "target": {"latitude": 38.9, "longitude": -76.4},
+            }})
+            self.assertEqual(ui.receive_json()["op"], "mission_plan_cleared")
+            self.assertNotIn("altitude", ui.receive_json()["waypoint"])
 
     def test_circle_command_routes_as_ship_relative_trajectory(self):
         _, headers = self.make_token(permission_level="mission_planning")

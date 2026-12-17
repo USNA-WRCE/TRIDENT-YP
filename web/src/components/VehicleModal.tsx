@@ -5,15 +5,19 @@ import type { Vehicle, VehicleType } from "../types";
 import { calculateRelativePosition } from "../utils/geo";
 import { isSarBehavior } from "../utils/behavior";
 import styles from "./VehicleModal.module.css";
-import { AttitudeHud } from "./AttitudeHud";
+import { VehicleHud, type Hud3DSettings } from "./VehicleHud";
 
 type VehicleModalProps = {
   vehicle: Vehicle;
   shipVehicle?: Vehicle;
+  shipVehicles: Vehicle[];
   canCommand?: boolean;
   landOnBoatReady?: boolean;
   onClose: () => void;
   onPopOutHud: () => void;
+  hud3DSettings: Hud3DSettings;
+  show3DHud: boolean;
+  onToggle3DHud: () => void;
   onLandOnBoat: () => void;
   onRtb: () => void;
   onEndSar: () => void;
@@ -78,10 +82,14 @@ function isGpsFixStale(stamp: number | undefined): boolean {
 export function VehicleModal({
   vehicle,
   shipVehicle,
+  shipVehicles,
   canCommand = true,
   landOnBoatReady = false,
   onClose,
   onPopOutHud,
+  hud3DSettings,
+  show3DHud,
+  onToggle3DHud,
   onLandOnBoat,
   onRtb,
   onEndSar,
@@ -152,7 +160,7 @@ export function VehicleModal({
         <div style={{ flex: 1 }}><h2>{vehicle.vehicle_id}</h2><p>{vehicle.connected ? "Connected" : "Last seen offline"}</p></div>
         <button className="icon-button" title="Close" onPointerDown={(event) => event.stopPropagation()} onClick={onClose}><X size={20} /></button>
       </div>
-      {hasAttitude && <div style={{ position: "relative" }}><AttitudeHud roll={vehicle.roll!} pitch={vehicle.pitch!} heading={vehicle.heading} altitude={position?.altitude} /><button className="icon-button" title="Pop out HUD to its own tab" onClick={onPopOutHud} style={{ position: "absolute", top: 24, left: 4, width: 22, height: 22, minHeight: 0, padding: 0 }}><ExternalLink size={12} /></button></div>}
+      {hasAttitude && <div style={{ position: "relative", aspectRatio: "300 / 210" }}><VehicleHud vehicle={vehicle} shipVehicles={shipVehicles} settings={hud3DSettings} show3D={show3DHud} onToggle3D={onToggle3DHud} /><button className="icon-button" title="Pop out HUD to its own tab" onClick={onPopOutHud} style={{ position: "absolute", top: 24, left: 4, width: 22, height: 22, minHeight: 0, padding: 0 }}><ExternalLink size={12} /></button></div>}
       <div className={hasAttitude ? `${styles.metrics} ${styles.compact}` : styles.metrics}>
         {!hasAttitude && <><Metric label="Latitude" value={position?.latitude.toFixed(6) ?? "--"} /><Metric label="Longitude" value={position?.longitude.toFixed(6) ?? "--"} /><Metric label="Altitude" value={`${(position?.altitude ?? 0).toFixed(1)} m`} /><Metric label="Heading" value={`${(vehicle.heading ?? 0).toFixed(0)} deg`} /></>}<Metric label="Battery" value={vehicle.battery?.percentage == null ? "--" : `${Math.round(vehicle.battery.percentage * 100)}%`} /><Metric label="Behavior" value={vehicle.behavior ? vehicle.behavior.replace(/_/g, " ") : "--"} />
         {vehicle.gps_fix && (() => {

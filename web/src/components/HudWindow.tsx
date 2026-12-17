@@ -2,10 +2,17 @@ import { Gauge, Maximize2, X } from "lucide-react";
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
 import type { Vehicle } from "../types";
-import { AttitudeHud } from "./AttitudeHud";
+import { VehicleHud, type Hud3DSettings } from "./VehicleHud";
 
 /** Floating, draggable attitude HUD that stays over the map for one vehicle. */
-export function HudWindow({ vehicle, onClose }: { vehicle: Vehicle; onClose: () => void }) {
+export function HudWindow({ vehicle, shipVehicles, onClose, hud3DSettings, show3DHud, onToggle3DHud }: {
+  vehicle: Vehicle;
+  shipVehicles: Vehicle[];
+  onClose: () => void;
+  hud3DSettings: Hud3DSettings;
+  show3DHud: boolean;
+  onToggle3DHud: () => void;
+}) {
   const [frame, setFrame] = useState(() => ({
     x: Math.max(16, window.innerWidth - 456),
     y: 120,
@@ -62,7 +69,7 @@ export function HudWindow({ vehicle, onClose }: { vehicle: Vehicle; onClose: () 
         </button>
       </header>
       {vehicle.roll != null && vehicle.pitch != null ? (
-        <AttitudeHud roll={vehicle.roll} pitch={vehicle.pitch} heading={vehicle.heading} altitude={vehicle.position?.altitude} />
+        <VehicleHud vehicle={vehicle} shipVehicles={shipVehicles} settings={hud3DSettings} show3D={show3DHud} onToggle3D={onToggle3DHud} />
       ) : (
         <div style={{ color: "#94a3b8", padding: 12, fontSize: 13 }}>No attitude data from {vehicle.vehicle_id}.</div>
       )}

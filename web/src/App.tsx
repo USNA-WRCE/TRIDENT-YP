@@ -28,7 +28,7 @@ import { MapContainer, Polyline, TileLayer, useMap, useMapEvents } from "react-l
 
 import { connectSITL, deleteInfluxData, disconnectSITL, exportFlightLog, fetchSettings, fetchRtcmStatus, getCurrentUser, listAxisCameras, listSITLBridges, sendCommand, setYpRole, triggerMOB, updateSettings, logout as logoutUser, fetchDeconflictionSettings, updateDeconflictionSettings } from "./api";
 import type { AxisCamera, CameraDetectionUpdate, CurrentUser, SITLBridge, RtcmStatus } from "./api";
-import type { Command, Position, RelativeWaypoint, Vehicle, VehicleType } from "./types";
+import type { Command, MissionPlanPoint, Position, RelativeWaypoint, Vehicle, VehicleType } from "./types";
 import Login from "./Login";
 const UserManagement = lazy(() => import("./UserManagement"));
 import { destinationPoint, localToGlobalWaypoint } from "./utils/geo";
@@ -53,6 +53,8 @@ import { isAgentAvailable, startAgentRelay } from "./services/relayAgent";
 
 const MissionPlannerMode = lazy(() => import("./components/MissionPlannerMode").then((module) => ({ default: module.MissionPlannerMode })));
 const WaypointPlanner = lazy(() => import("./components/WaypointPlanner").then((module) => ({ default: module.WaypointPlanner })));
+import type { MapSource } from "./components/map/Photorealistic3DMap";
+const Photorealistic3DMap = lazy(() => import("./components/map/Photorealistic3DMap").then((module) => ({ default: module.Photorealistic3DMap })));
 
 
 const USNA_CENTER: [number, number] = [38.9822, -76.4819];
@@ -98,8 +100,7 @@ function formatSecondsAgo(epochSeconds: number | null): string {
   return `${Math.round(deltaS / 60)}m ago`;
 }
 const BRAND_LOGO_URL = `${import.meta.env.BASE_URL}logos/usna_crest_jhublue.png`;
-type MapBase = "satellite" | "street";
-type MapSource = "auto" | "cache" | "online";
+type MapBase = "satellite" | "street" | "photorealistic3d";
 
 interface MapActionMenuState {
   lat: number;
@@ -154,13 +155,18 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [showSettings, setShowSettings] = useState(false);
   const [topicFilters, setTopicFilters] = useState<string[]>([]);
   const [messageLog, setMessageLog] = useState<StreamMessage[]>([]);
-  const [mapBase, setMapBase] = usePersistentState<MapBase>("map-base", "satellite", (v): v is MapBase => v === "satellite" || v === "street");
+  const [mapBase, setMapBase] = usePersistentState<MapBase>("map-base", "satellite", (v): v is MapBase => v === "satellite" || v === "street" || v === "photorealistic3d");
+  const [cesiumIonToken, setCesiumIonToken] = usePersistentState("cesium-ion-token", "");
+  const [serverIonConfigured, setServerIonConfigured] = useState(false);
+  const [googleMapsApiKey, setGoogleMapsApiKey] = usePersistentState("google-maps-api-key", "");
   const [showWeatherRadar, setShowWeatherRadar] = usePersistentState("show-weather-radar", false);
   const [showWindOverlay, setShowWindOverlay] = usePersistentState("show-wind-overlay", false);
   const [mapSource, setMapSource] = usePersistentState<MapSource>("map-source", DEMO_MODE ? "online" : "auto", (v): v is MapSource => v === "auto" || v === "cache" || v === "online");
+  const [show3DHud, setShow3DHud] = useState(false);
   const [mapMenuExpanded, setMapMenuExpanded] = useState(false);
   const [mapZoom, setMapZoom] = useState(17);
   const [mapCenter, setMapCenter] = useState<[number, number]>(USNA_CENTER);
+  const mapViewportRef = useRef<(() => { center: [number, number]; zoom: number } | null) | null>(null);
   const [followYp, setFollowYp] = useState(true);
   const [showYpRangeRings, setShowYpRangeRings] = useState(true);
   const [messageRetentionMinutes, setMessageRetentionMinutes] = useState(10);
@@ -235,7 +241,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [sitlBridges, setSitlBridges] = useState<Record<string, SITLBridge>>({});
   const [ypRoleVehicleId, setYpRoleVehicleId] = useState<string | null>(null);
   const [sarPatterns, setSarPatterns] = useState<Record<string, { patternType: string; waypoints: [number, number][] }>>({});
-  const [missionPlans, setMissionPlans] = useState<Record<string, [number, number][]>>({});
+  const [missionPlans, setMissionPlans] = useState<Record<string, MissionPlanPoint[]>>({});
   const [shipRelativePlans, setShipRelativePlans] = useState<Record<string, { shipVehicleId: string; localWaypoints: RelativeWaypoint[] }>>({});
   const [rtbFollowState, setRtbFollowState] = useState<Record<string, boolean>>({});
   const spokenFeedback = useSpokenFeedback();
@@ -258,7 +264,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         setMessageLog([]);
         setWaypointMarkers(Object.fromEntries((payload.waypoints as WaypointMarker[] | undefined ?? []).map((waypoint) => [waypoint.vehicle_id, waypoint])));
         setSarPatterns(Object.fromEntries(Object.entries(payload.sar_patterns as Record<string, { pattern_type: string; waypoints: [number, number][] }> | undefined ?? {}).map(([vehicleId, pattern]) => [vehicleId, { patternType: pattern.pattern_type, waypoints: pattern.waypoints }])));
-        setMissionPlans(payload.mission_plans as Record<string, [number, number][]> ?? {});
+        setMissionPlans(payload.mission_plans as Record<string, MissionPlanPoint[]> ?? {});
         setShipRelativePlans(Object.fromEntries(Object.entries(payload.ship_relative_plans as Record<string, { ship_vehicle_id: string; local_waypoints: RelativeWaypoint[] }> | undefined ?? {}).map(([vehicleId, plan]) => [vehicleId, { shipVehicleId: plan.ship_vehicle_id, localWaypoints: plan.local_waypoints }])));
         setRtbFollowState(payload.rtb_follow_state as Record<string, boolean> ?? {});
       }
@@ -360,7 +366,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         setWaypointMarkers((current) => ({ ...current, [waypoint.vehicle_id]: waypoint }));
       }
       if (payload.op === "mission_plan_overlay") {
-        setMissionPlans((current) => ({ ...current, [payload.vehicle_id as string]: payload.waypoints as [number, number][] }));
+        setMissionPlans((current) => ({ ...current, [payload.vehicle_id as string]: payload.waypoints as MissionPlanPoint[] }));
       }
       if (payload.op === "mission_plan_cleared") {
         setMissionPlans((current) => { const next = { ...current }; delete next[payload.vehicle_id as string]; return next; });
@@ -460,7 +466,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   };
 
   useEffect(() => {
-    if (!DEMO_MODE || !("serviceWorker" in navigator)) {
+    if (!("serviceWorker" in navigator)) {
       return;
     }
     navigator.serviceWorker.register(`${import.meta.env.BASE_URL}tile-cache-sw.js`).catch(() => undefined);
@@ -511,6 +517,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
     fetchSettings()
       .then((serverSettings) => {
         if (cancelled) return;
+        setServerIonConfigured(serverSettings.cesium_ion_configured === true);
         if (typeof serverSettings.trail_seconds === "number") {
           setTrailSeconds(serverSettings.trail_seconds);
         }
@@ -581,7 +588,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         }
         setSettingsLoaded(true);
       })
-      .catch(() => setSettingsLoaded(true));
+      .catch((error: unknown) => {
+        console.error("Failed to load server settings.", error);
+        setSettingsLoaded(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -722,6 +732,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   }, [showSettings, mapMenuExpanded]);
 
   const vehicleList = useMemo(() => Object.values(vehicles).filter((vehicle) => vehicle.position), [vehicles]);
+  const shipVehicles = useMemo(() => vehicleList.filter((vehicle) => vehicle.vehicle_type === "yp"), [vehicleList]);
   const yp = selectYpVehicle(Object.values(vehicles), ypRoleVehicleId);
   const ypGpsLinked = Boolean(yp?.connected);
   const filteredMessages = useMemo(() => filterMessages(messageLog, topicFilters), [messageLog, topicFilters]);
@@ -744,10 +755,11 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const sendWaypoint = (vehicleId: string, lat: number, lon: number, altitude?: number) => {
     // Right-click "Send Vehicle" should interrupt any active SAR mission first.
     command(vehicleId, { type: "cancel_sar" });
-    if (!command(vehicleId, { type: "waypoint", target: { latitude: lat, longitude: lon, altitude: altitude ?? vehicles[vehicleId]?.position?.altitude ?? 0 } })) return;
+    const targetAltitude = altitude ?? vehicles[vehicleId]?.position?.altitude ?? 0;
+    if (!command(vehicleId, { type: "waypoint", target: { latitude: lat, longitude: lon, altitude: targetAltitude } })) return;
     setWaypointMarkers((current) => ({
       ...current,
-      [vehicleId]: { vehicle_id: vehicleId, latitude: lat, longitude: lon },
+      [vehicleId]: { vehicle_id: vehicleId, latitude: lat, longitude: lon, altitude: targetAltitude },
     }));
   };
 
@@ -911,52 +923,34 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       {activeTab === "history" ? (
         <HistoryExplorer />
       ) : activeTab === "map" ? (
-        <MapContainer center={mapCenter} zoom={mapZoom} minZoom={3} maxZoom={20} zoomControl className="map">
-          <TileLayer key={`${mapBase}-${renderedMapSource}`} url={mapLayer.url} attribution={mapLayer.attribution} maxNativeZoom={mapLayer.maxNativeZoom} maxZoom={20} />
-                    {showWeatherRadar && <WeatherRadarLayer />}
-                    <WindLayer yp={yp} showVectors={showWindOverlay} onToggleVectors={() => setShowWindOverlay((value) => !value)} />
-          <MapZoomTracker onZoom={setMapZoom} />
-          <MapCommander
-            onMapAction={(lat, lon, point) => {
-              setMapActionMenu({ lat, lon, x: point.x, y: point.y });
-              setVoiceSelectedLocation({ latitude: lat, longitude: lon });
-            }}
-          />
-          <MapPanTracker onManualPan={() => setFollowYp(false)} onPan={setMapCenter} />
-          <FollowYpCenter yp={yp} enabled={followYp} onCenterChange={setMapCenter} />
-          <FitAllControl vehicles={vehicleList} />
-          {showYpRangeRings && <YpRangeRings yp={yp} />}
-          {(Object.entries(sarPatterns) as Array<[string, { patternType: string; waypoints: [number, number][] }]>).map(([vehicleId, pattern]) => (
-            <SarPatternOverlay
-              key={vehicleId}
-              vehicleId={vehicleId}
-              patternType={pattern.patternType}
-              waypoints={pattern.waypoints}
-              color={vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f97316"}
-              onClear={() => command(vehicleId, { type: "clear_sar_pattern" })}
-            />
-          ))}
-          {Object.entries(missionPlans).map(([vehicleId, waypoints]) => (
-            waypoints.length > 1 && <Polyline key={`mission-${vehicleId}`} positions={waypoints} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#2563eb", weight: 3, opacity: 0.9 }} />
-          ))}
-          {Object.entries(shipRelativePlans).map(([vehicleId, plan]) => {
-            const ship = vehicles[plan.shipVehicleId];
-            if (!ship?.position || ship.heading == null) return null;
-            const positions: [number, number][] = plan.localWaypoints.map((waypoint) => {
-              const global = localToGlobalWaypoint(ship.position!.latitude, ship.position!.longitude, ship.heading!, ship.position!.altitude, waypoint.x, waypoint.y, waypoint.z);
-              return [global.latitude, global.longitude];
-            });
-            return positions.length > 1 && <Polyline key={`ship-relative-${vehicleId}`} positions={positions} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f59e0b", weight: 3, opacity: 0.9 }} />;
-          })}
-          {Object.values(waypointMarkers)
-            .filter((waypoint) => !VIEW_MODE || isSimVehicle(waypoint.vehicle_id))
-            .map((waypoint) => (
-            <WaypointCrosshair
-              key={waypoint.vehicle_id}
-              waypoint={waypoint}
-              vehicle={vehicles[waypoint.vehicle_id]}
+        mapBase === "photorealistic3d" ? (
+          <Suspense fallback={<div className="loading-state">Loading Photorealistic 3D map...</div>}>
+            <Photorealistic3DMap
+              center={mapCenter}
+              zoom={mapZoom}
+              onCenterChange={setMapCenter}
+              onZoomChange={setMapZoom}
+              viewportRef={mapViewportRef}
+              onManualPan={() => setFollowYp(false)}
+              followYp={followYp}
               yp={yp}
-              onClick={() => {
+              vehicles={vehicleList}
+              trailSeconds={trailSeconds}
+              showYpRangeRings={showYpRangeRings}
+              sarPatterns={sarPatterns}
+              missionPlans={missionPlans}
+              shipRelativePlans={shipRelativePlans}
+              waypointMarkers={Object.fromEntries(
+                Object.entries(waypointMarkers).filter(([, wp]) => !VIEW_MODE || isSimVehicle(wp.vehicle_id)),
+              )}
+              onSelectVehicle={(vehicle) => {
+                setMapActionMenu(null);
+                if (vehicle.vehicle_type === "yp") {
+                  setFollowYp(true);
+                }
+                setSelected(vehicle);
+              }}
+              onSelectWaypoint={(waypoint) => {
                 const selectedVehicle = vehicles[waypoint.vehicle_id];
                 if (!selectedVehicle) return;
                 setMapActionMenu(null);
@@ -965,35 +959,105 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                 }
                 setSelected(selectedVehicle);
               }}
-              onDragStart={() => {
-                followBeforeWaypointDragRef.current = followYp;
-                setFollowYp(false);
+              onMapContextMenu={(lat, lon, point) => {
+                setMapActionMenu({ lat, lon, x: point.x, y: point.y });
+                setVoiceSelectedLocation({ latitude: lat, longitude: lon });
               }}
-              onMove={(lat, lon) => sendWaypoint(waypoint.vehicle_id, lat, lon)}
-              onDragEnd={() => {
-                if (followBeforeWaypointDragRef.current) {
-                  window.setTimeout(() => setFollowYp(true), 250);
-                }
-              }}
-            />
-          ))}
-          {vehicleList.map((vehicle) => (
-            <VehicleLayer
-              key={vehicle.vehicle_id}
-              vehicle={vehicle}
-              trailSeconds={trailSeconds}
-              isPhoneViewer={isPhoneViewer}
-              mapZoom={mapZoom}
-              onClick={() => {
-                setMapActionMenu(null);
-                if (vehicle.vehicle_type === "yp") {
-                  setFollowYp(true);
-                }
-                setSelected(vehicle);
+              cesiumIonToken={cesiumIonToken}
+              serverIonConfigured={serverIonConfigured}
+              googleMapsApiKey={googleMapsApiKey}
+              mapSource={renderedMapSource}
+              onOpenSettings={() => {
+                setSettingsTab("display");
+                setShowSettings(true);
               }}
             />
-          ))}
-        </MapContainer>
+          </Suspense>
+        ) : (
+          <MapContainer center={mapCenter} zoom={mapZoom} minZoom={3} maxZoom={20} zoomControl className="map">
+            <TileLayer key={`${mapBase}-${renderedMapSource}`} url={mapLayer.url} attribution={mapLayer.attribution} maxNativeZoom={mapLayer.maxNativeZoom} maxZoom={20} />
+                      {showWeatherRadar && <WeatherRadarLayer />}
+                      <WindLayer yp={yp} showVectors={showWindOverlay} onToggleVectors={() => setShowWindOverlay((value) => !value)} />
+            <MapZoomTracker onZoom={setMapZoom} />
+            <MapCommander
+              onMapAction={(lat, lon, point) => {
+                setMapActionMenu({ lat, lon, x: point.x, y: point.y });
+                setVoiceSelectedLocation({ latitude: lat, longitude: lon });
+              }}
+            />
+            <MapPanTracker onManualPan={() => setFollowYp(false)} onPan={setMapCenter} viewportRef={mapViewportRef} />
+            <FollowYpCenter yp={yp} enabled={followYp} onCenterChange={setMapCenter} />
+            <FitAllControl vehicles={vehicleList} />
+            {showYpRangeRings && <YpRangeRings yp={yp} />}
+            {(Object.entries(sarPatterns) as Array<[string, { patternType: string; waypoints: [number, number][] }]>).map(([vehicleId, pattern]) => (
+              <SarPatternOverlay
+                key={vehicleId}
+                vehicleId={vehicleId}
+                patternType={pattern.patternType}
+                waypoints={pattern.waypoints}
+                color={vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f97316"}
+                onClear={() => command(vehicleId, { type: "clear_sar_pattern" })}
+              />
+            ))}
+            {Object.entries(missionPlans).map(([vehicleId, waypoints]) => (
+              waypoints.length > 1 && <Polyline key={`mission-${vehicleId}`} positions={waypoints} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#2563eb", weight: 3, opacity: 0.9 }} />
+            ))}
+            {Object.entries(shipRelativePlans).map(([vehicleId, plan]) => {
+              const ship = vehicles[plan.shipVehicleId];
+              if (!ship?.position || ship.heading == null) return null;
+              const positions: [number, number][] = plan.localWaypoints.map((waypoint) => {
+                const global = localToGlobalWaypoint(ship.position!.latitude, ship.position!.longitude, ship.heading!, ship.position!.altitude, waypoint.x, waypoint.y, waypoint.z);
+                return [global.latitude, global.longitude];
+              });
+              return positions.length > 1 && <Polyline key={`ship-relative-${vehicleId}`} positions={positions} pathOptions={{ color: vehicles[vehicleId] ? vehicleTrailColor(vehicles[vehicleId]) : "#f59e0b", weight: 3, opacity: 0.9 }} />;
+            })}
+            {Object.values(waypointMarkers)
+              .filter((waypoint) => !VIEW_MODE || isSimVehicle(waypoint.vehicle_id))
+              .map((waypoint) => (
+              <WaypointCrosshair
+                key={waypoint.vehicle_id}
+                waypoint={waypoint}
+                vehicle={vehicles[waypoint.vehicle_id]}
+                yp={yp}
+                onClick={() => {
+                  const selectedVehicle = vehicles[waypoint.vehicle_id];
+                  if (!selectedVehicle) return;
+                  setMapActionMenu(null);
+                  if (selectedVehicle.vehicle_type === "yp") {
+                    setFollowYp(true);
+                  }
+                  setSelected(selectedVehicle);
+                }}
+                onDragStart={() => {
+                  followBeforeWaypointDragRef.current = followYp;
+                  setFollowYp(false);
+                }}
+                onMove={(lat, lon) => sendWaypoint(waypoint.vehicle_id, lat, lon)}
+                onDragEnd={() => {
+                  if (followBeforeWaypointDragRef.current) {
+                    window.setTimeout(() => setFollowYp(true), 250);
+                  }
+                }}
+              />
+            ))}
+            {vehicleList.map((vehicle) => (
+              <VehicleLayer
+                key={vehicle.vehicle_id}
+                vehicle={vehicle}
+                trailSeconds={trailSeconds}
+                isPhoneViewer={isPhoneViewer}
+                mapZoom={mapZoom}
+                onClick={() => {
+                  setMapActionMenu(null);
+                  if (vehicle.vehicle_type === "yp") {
+                    setFollowYp(true);
+                  }
+                  setSelected(vehicle);
+                }}
+              />
+            ))}
+          </MapContainer>
+        )
       ) : activeTab === "mission" ? (
         <Suspense fallback={<div className="loading-state">Loading mission planner...</div>}>
           <MissionPlannerMode
@@ -1022,6 +1086,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
            yp={yp} 
            vehicles={vehicleList.filter(v => v.vehicle_type !== "yp")} 
            onCommand={command} 
+           cesiumIonToken={cesiumIonToken}
+           serverIonConfigured={serverIonConfigured}
+           googleMapsApiKey={googleMapsApiKey}
+           mapSource={renderedMapSource}
           />
         </Suspense>
       )}
@@ -1059,12 +1127,23 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             mapMenuToggleRef.current = node;
           }}
           onExpandedChange={setMapMenuExpanded}
-          onMapBaseChange={setMapBase}
+          onMapBaseChange={(base) => {
+            if (activeTab === "map" && base !== mapBase) {
+              const viewport = mapViewportRef.current?.();
+              if (viewport) {
+                setMapCenter(viewport.center);
+                setMapZoom(viewport.zoom);
+              }
+            }
+            setMapBase(base);
+          }}
           onMapSourceChange={setMapSource}
           showWeatherRadar={showWeatherRadar}
           showWindOverlay={showWindOverlay}
           onWeatherRadarChange={setShowWeatherRadar}
           onWindOverlayChange={setShowWindOverlay}
+          is3DMap={activeTab === "map" && mapBase === "photorealistic3d"}
+          isMission={activeTab === "mission"}
         />
       )}
 
@@ -1244,6 +1323,38 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                 <span>YP range rings</span>
                 <input type="checkbox" checked={showYpRangeRings} onChange={(event) => setShowYpRangeRings(event.target.checked)} />
               </label>
+              <section className="settings-3d-tiles-section" aria-labelledby="photorealistic-3d-title">
+                <div className="settings-section-heading">
+                  <Layers size={16} />
+                  <strong id="photorealistic-3d-title">Photorealistic 3D Tiles</strong>
+                </div>
+                <p className="settings-hint">
+                  {serverIonConfigured
+                    ? "A server-side Cesium ion token is configured for all computers."
+                    : "No server-side Cesium ion token is configured."}
+                  {" "}Browser credentials below are stored only in this browser. A Google Maps key takes precedence over ion tokens.
+                </p>
+                <label>
+                  Cesium Ion Access Token
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder="eyJhbGciOi... (or VITE_CESIUM_ION_TOKEN)"
+                    value={cesiumIonToken}
+                    onChange={(event) => setCesiumIonToken(event.target.value)}
+                  />
+                </label>
+                <label>
+                  Google Maps API Key
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder="AIzaSy... (or VITE_GOOGLE_MAPS_API_KEY)"
+                    value={googleMapsApiKey}
+                    onChange={(event) => setGoogleMapsApiKey(event.target.value)}
+                  />
+                </label>
+              </section>
               <label>
                 DB retention
                 <span>{messageRetentionMinutes} min</span>
@@ -1756,6 +1867,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
         <VehicleModal
           // Lookup the live vehicle data, fallback to the snapshot if it briefly disconnects
           vehicle={vehicles[selected.vehicle_id] || selected}
+          shipVehicles={shipVehicles}
+          hud3DSettings={{ cesiumIonToken, serverIonConfigured, googleMapsApiKey, mapSource: renderedMapSource }}
+          show3DHud={show3DHud}
+          onToggle3DHud={() => setShow3DHud((value) => !value)}
           shipVehicle={yp}
           canCommand={!VIEW_MODE || isSimVehicle(selected.vehicle_id)}
           landOnBoatReady={Boolean(rtbFollowState[selected.vehicle_id])}
@@ -1840,7 +1955,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
       )}
 
       {hudVehicleId && vehicles[hudVehicleId] && (
-        <HudWindow vehicle={vehicles[hudVehicleId]} onClose={() => setHudVehicleId(null)} />
+        <HudWindow vehicle={vehicles[hudVehicleId]} shipVehicles={shipVehicles} onClose={() => setHudVehicleId(null)} hud3DSettings={{ cesiumIonToken, serverIonConfigured, googleMapsApiKey, mapSource: renderedMapSource }} show3DHud={show3DHud} onToggle3DHud={() => setShow3DHud((value) => !value)} />
       )}
 
       {streamVehicleId && (
@@ -2112,6 +2227,8 @@ function MapMenu({
   onMapSourceChange,
   onWeatherRadarChange,
   onWindOverlayChange,
+  is3DMap,
+  isMission,
 }: {
   mapBase: MapBase;
   mapSource: MapSource;
@@ -2125,6 +2242,8 @@ function MapMenu({
   onMapSourceChange: (source: MapSource) => void;
   onWeatherRadarChange: (show: boolean) => void;
   onWindOverlayChange: (show: boolean) => void;
+  is3DMap: boolean;
+  isMission: boolean;
 }) {
   return (
     <div className="map-menu-shell" aria-label="Map options">
@@ -2143,7 +2262,14 @@ function MapMenu({
               <input type="radio" name="map-base" value="street" checked={mapBase === "street"} onChange={() => onMapBaseChange("street")} />
               Street Maps
             </label>
+            <label>
+              <input type="radio" name="map-base" value="photorealistic3d" checked={mapBase === "photorealistic3d"} onChange={() => onMapBaseChange("photorealistic3d")} />
+              Photorealistic 3D
+            </label>
           </fieldset>
+          {isMission && mapBase === "photorealistic3d" && (
+            <p className="settings-hint">The mission planner uses the 2D satellite map.</p>
+          )}
           <fieldset>
             <legend>Source</legend>
             <label>
@@ -2162,14 +2288,15 @@ function MapMenu({
           <fieldset>
             <legend>Overlay</legend>
             <label>
-              <input type="checkbox" checked={showWeatherRadar} onChange={(event) => onWeatherRadarChange(event.target.checked)} />
+              <input type="checkbox" checked={showWeatherRadar} disabled={is3DMap} onChange={(event) => onWeatherRadarChange(event.target.checked)} />
               Weather radar
             </label>
             <label>
-              <input type="checkbox" checked={showWindOverlay} onChange={(event) => onWindOverlayChange(event.target.checked)} />
+              <input type="checkbox" checked={showWindOverlay} disabled={is3DMap} onChange={(event) => onWindOverlayChange(event.target.checked)} />
               Winds
             </label>
           </fieldset>
+          {is3DMap && <p className="settings-hint">Weather radar and wind overlays are unavailable in 3D.</p>}
         </div>
       )}
     </div>
@@ -2343,7 +2470,22 @@ function MapCommander({
   return null;
 }
 
-function MapPanTracker({ onManualPan, onPan }: { onManualPan: () => void; onPan: (center: [number, number]) => void }) {
+function MapPanTracker({ onManualPan, onPan, viewportRef }: {
+  onManualPan: () => void;
+  onPan: (center: [number, number]) => void;
+  viewportRef: React.MutableRefObject<(() => { center: [number, number]; zoom: number } | null) | null>;
+}) {
+  const map = useMap();
+  useEffect(() => {
+    const readViewport = () => {
+      const center = map.getCenter();
+      return { center: [center.lat, center.lng] as [number, number], zoom: map.getZoom() };
+    };
+    viewportRef.current = readViewport;
+    return () => {
+      if (viewportRef.current === readViewport) viewportRef.current = null;
+    };
+  }, [map, viewportRef]);
   useMapEvents({
     dragstart() {
       onManualPan();

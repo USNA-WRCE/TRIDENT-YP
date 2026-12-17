@@ -5,7 +5,8 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { Circle, Download, Trash2, Upload } from "lucide-react";
-import { WaypointScene } from "./3d/WaypointScene";
+import { LocalWaypointPreview } from "./3d/LocalWaypointPreview";
+import type { MapSource } from "./map/mapScale";
 import type { Command, RelativeWaypoint, Vehicle } from "../types";
 import { usePersistentState } from "../hooks/usePersistentState";
 import { applyDispatchAltitudeOffset, parseLocalWaypointPlan, serializeLocalWaypointPlan } from "../services/localWaypointPlan";
@@ -17,10 +18,18 @@ export function WaypointPlanner({
   yp,
   vehicles,
   onCommand,
+  cesiumIonToken,
+  serverIonConfigured,
+  googleMapsApiKey,
+  mapSource,
 }: {
   yp?: Vehicle;
   vehicles: Vehicle[];
   onCommand: (vehicleId: string, cmd: Command) => void;
+  cesiumIonToken?: string;
+  serverIonConfigured?: boolean;
+  googleMapsApiKey?: string;
+  mapSource: MapSource;
 }) {
   const [waypoints, setWaypoints] = useState<LocalWaypoint[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -151,7 +160,16 @@ export function WaypointPlanner({
           overflow: "hidden",
         }}
       >
-        <WaypointScene waypoints={previewWaypoints} selectedId={selectedId} />
+        <LocalWaypointPreview
+          yp={yp}
+          waypoints={previewWaypoints}
+          selectedId={selectedId}
+          onSelect={setSelectedId}
+          cesiumIonToken={cesiumIonToken}
+          serverIonConfigured={serverIonConfigured}
+          googleMapsApiKey={googleMapsApiKey}
+          mapSource={mapSource}
+        />
       </div>
       <div
         style={{

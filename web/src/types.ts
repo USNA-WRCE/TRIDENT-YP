@@ -1,5 +1,7 @@
 export type VehicleType = "uav" | "uavf" | "usv" | "ugv" | "uuv" | "yp";
 
+export type MissionPlanPoint = [number, number, number?];
+
 export interface Position {
   latitude: number;
   longitude: number;

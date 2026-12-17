@@ -19,6 +19,7 @@ export interface WaypointMarker {
   vehicle_id: string;
   latitude: number;
   longitude: number;
+  altitude?: number;
   trackingYP?: boolean;
 }
 

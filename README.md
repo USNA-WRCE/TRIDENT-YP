@@ -128,6 +128,12 @@ The settings tabs appear in the UI as Display, Deconfliction, Man Overboard, Ves
 
 Settings persist in SQLite and are available through `GET` and `PUT /api/settings`. Deconfliction settings use `GET` and `PUT /api/deconfliction/settings`.
 
+The map layer menu includes **Photorealistic 3D**, which streams Google Photorealistic 3D Tiles using CesiumJS and WebGL. For a shared Cesium ion token, set `CESIUM_ION_TOKEN` in the server's ignored `.env` file and recreate `yp-server`; the token stays on the server and is used by both the global map and Local Waypoint Planner. The token must have access to Google Photorealistic 3D Tiles. Server-side ion requests require a logged-in session, and use of the shared token can incur provider charges. Alternatively, enter a browser-local Cesium ion token or Google Maps Platform key with the Map Tiles API enabled in Settings > Display. A Google key takes precedence, then the server ion token, then the browser ion token.
+
+Vehicle attitude HUDs have a **3D** toggle for a vehicle-perspective photorealistic view; **Horizon** switches back. The floating HUD keeps the selected view. The 3D HUD uses the same credentials, map source, and displays tracked YP models at their current positions and headings. It requires position, heading, and attitude telemetry. Its camera height adds reported relative altitude to a surface height sampled when the view starts; the fixed reference avoids jumps over changing terrain, but may be inaccurate if the sampled location differs from the vehicle's home elevation or is on a building. It is not suitable for navigation.
+
+The 3D map opens looking straight down at the current map center; tilt the camera to explore in 3D. YP uses the Local Waypoint Planner's 3D vessel model, scaled to 108 feet (32.9184 m) long; USV icons lie flat at the sampled 3D surface, and UGVs use the surface at their location. Other vehicle altitudes, including negative UUV depths, are shown as offsets from the sampled YP surface (or another surface vessel, or the local surface when none is available). Absolute mission routes and waypoint markers preserve their planned relative heights against the same surface reference. Ship-relative routes also include the ship's reported relative altitude and each waypoint's `z`. Older overlays without planned heights use the vehicle's displayed height when available. Search grids follow the displayed altitude of their assigned vehicle; without its position they fall back to 30 m above the ellipsoid. This approximates the common operational reference; telemetry from different vehicles may use different altitude datums. Submerged markers remain visible through the surface, while their trails can be obscured. Surface height is approximate; when unavailable, a warning appears and the last sampled height (or initially the ellipsoid) is used. The 3D map supports vehicle selection and right-click map commands, but weather radar, wind overlays, waypoint dragging, and SAR pattern clearing require a 2D layer. The mission planner remains 2D. Imagery, 3D positions, and picked coordinates are approximate; verify command destinations before use. If tiles cannot load, switch back to Satellite or Street Maps.
+
 The RTK source fields are `rtk_source_type`, `rtk_host_or_port`, `rtk_network_port`, and `rtk_baudrate`. Serial sources default to `/dev/ttyACM0` at `115200` baud; TCP and UDP sources use the configured host or interface and port `9000`. The server retries unavailable sources and stops the background RTCM task on shutdown. To use a serial source in Docker, pass the device through under `yp-server` in `docker-compose.yml`.
 
 ### Flight log export
@@ -473,6 +479,8 @@ Published mission overlays remain on the map until cleared.
 
 The **Local Waypoint Planner** tab is separate from Mission Planner. It creates ship-relative trajectories from the current YP position and provides spatial context for local operations. It uses the `ship_relative_trajectory` command with `RelativeWaypoint` values (`x`, `y`, `z`): `x` is starboard-positive, `y` is bow/forward-positive, and `z` is an altitude adjustment above the selected base dispatch altitude.
 
+Its 3D preview uses Photorealistic 3D tiles at the YP position when credentials, GPS, heading, and tiles are available, respecting the map source setting. Otherwise it retains the local grid preview. The camera stays centered on the YP while allowing orbit and zoom. Preview waypoint heights are relative to the sampled YP surface and show the unadjusted `z` values; the dispatch altitude offset is applied only when dispatching.
+
 - Add points in the top-down planner or generate a circular track. The circle starts at the YP's bow and places evenly spaced points clockwise; configure its radius (1–75 m) and waypoint count (3–100). The lateral view has 25 m, 50 m, and 75 m range rings.
 - **Base dispatch altitude** defaults to 15 m above the YP. The altitude profile shows each point's final relative altitude; dragging a point adjusts that height relative to the base. The resulting waypoint `z` sent to bridges is the base altitude plus the point adjustment. New waypoints and generated circles start with a 0 m adjustment, so they dispatch at the selected base altitude.
 - **Face inward toward YP** makes the dispatched vehicle continuously face the YP. When disabled, the vehicle faces its current direction of travel toward the active waypoint.
@@ -767,7 +775,7 @@ For real NMEA GPS, use `GPS_MODE: serial`, set `SERIAL_PORT` and `BAUD_RATE`, an
 
 ### Map tiles
 
-Street Maps use OpenStreetMap; Satellite uses Esri World Imagery. The server proxies and caches visible tiles at:
+Street Maps use OpenStreetMap; Satellite uses Esri World Imagery; Photorealistic 3D uses Google Photorealistic 3D Tiles. The server proxies and caches visible tiles at:
 
 ```text
 http://localhost:8000/tiles/osm/<z>/<x>/<y>.png

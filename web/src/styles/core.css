@@ -7,6 +7,56 @@
   height: 100%;
 }
 
+.cesium-photorealistic-map {
+  position: relative;
+}
+
+.cesium-viewer-host {
+  width: 100%;
+  height: 100%;
+}
+
+.cesium-controls {
+  position: absolute;
+  z-index: 800;
+  top: 168px;
+  left: 8px;
+  display: grid;
+  gap: 6px;
+}
+
+.cesium-controls .fit-control {
+  position: static;
+}
+
+.cesium-status-banner,
+.cesium-key-banner {
+  position: absolute;
+  z-index: 800;
+  top: 110px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(90%, 700px);
+  padding: 8px 12px;
+  border-radius: 6px;
+  color: #fff;
+  background: #1e293b;
+}
+
+.cesium-key-banner {
+  background: #9a3412;
+}
+
+.cesium-key-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
 .app.picking .map {
   cursor: crosshair;
 }

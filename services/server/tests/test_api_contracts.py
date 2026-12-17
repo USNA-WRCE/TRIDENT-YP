@@ -80,12 +80,15 @@ class APIContractTests(DatabaseTestCase):
                 self.assertNotIn("history", update["vehicle"])
                 command = {"type": "waypoint", "target": {"latitude": 38.91, "longitude": -76.41, "altitude": 10}}
                 ui.send_json({"op": "command", "vehicle_id": "boat-01", "command": command})
-                self.assertEqual(ui.receive_json()["op"], "waypoint_overlay")
+                overlay = ui.receive_json()
+                self.assertEqual(overlay["op"], "waypoint_overlay")
+                self.assertEqual(overlay["waypoint"]["altitude"], 10)
                 self.assertTrue(ui.receive_json()["delivered"])
                 self.assertEqual(vehicle.receive_json()["command"], command)
                 with self.client.websocket_connect("/ws/ui") as late_ui:
                     snapshot = late_ui.receive_json()
                     self.assertEqual(snapshot["waypoints"][0]["latitude"], 38.91)
+                    self.assertEqual(snapshot["waypoints"][0]["altitude"], 10)
                     self.assertEqual(len(snapshot["vehicles"][0]["history"]), 1)
                 vehicle.close()
                 disconnect_update = ui.receive_json()

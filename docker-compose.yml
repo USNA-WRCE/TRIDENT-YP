@@ -46,6 +46,7 @@ services:
       PIPER_MODEL_PATH: /data/voice_models/en_US-lessac-medium.onnx
       TILE_DIR: /data/tiles
       TILE_CACHE_DIR: /data/tile-cache
+      CESIUM_ION_TOKEN: ${CESIUM_ION_TOKEN:-}
       OSM_TILE_URL: https://tile.openstreetmap.org/{z}/{x}/{y}.png
       OSM_USER_AGENT: YPGroundStation/0.1
       OSM_REFERER: http://localhost:8080/

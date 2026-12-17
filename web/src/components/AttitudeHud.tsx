@@ -7,10 +7,10 @@ const ALT_PX_PER_M = 5;
 const HDG_PX_PER_DEG = 3.5;
 const CARDINALS: Record<number, string> = { 0: "N", 45: "NE", 90: "E", 135: "SE", 180: "S", 225: "SW", 270: "W", 315: "NW" };
 
-type AttitudeHudProps = { roll: number; pitch: number; heading?: number; altitude?: number };
+type AttitudeHudProps = { roll: number; pitch: number; heading?: number; altitude?: number; transparentBackground?: boolean };
 
 /** SVG attitude indicator with heading tape (top) and altitude tape (right). */
-export function AttitudeHud({ roll, pitch, heading, altitude }: AttitudeHudProps) {
+export function AttitudeHud({ roll, pitch, heading, altitude, transparentBackground = false }: AttitudeHudProps) {
   const pitchOffset = pitch * PX_PER_DEG;
   const ladder = [];
   for (let deg = -30; deg <= 30; deg += 5) {
@@ -65,15 +65,15 @@ export function AttitudeHud({ roll, pitch, heading, altitude }: AttitudeHudProps
   }
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" height="100%" style={{ display: "block", minHeight: 0, background: "#0f172a" }} role="img" aria-label="Attitude indicator">
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" height="100%" style={{ display: "block", minHeight: 0, background: transparentBackground ? "transparent" : "#0f172a" }} role="img" aria-label="Attitude indicator">
       <defs>
         <clipPath id="hud-clip"><rect x={0} y={22} width={W - 54} height={H - 22} /></clipPath>
       </defs>
       <g clipPath="url(#hud-clip)">
         <g transform={`translate(${CX} ${CY}) rotate(${-roll})`}>
           <g transform={`translate(0 ${pitchOffset})`}>
-            <rect x={-400} y={-400} width={800} height={400} fill="#3b82c4" />
-            <rect x={-400} y={0} width={800} height={400} fill="#7a6a2f" />
+            {!transparentBackground && <rect x={-400} y={-400} width={800} height={400} fill="#3b82c4" />}
+            {!transparentBackground && <rect x={-400} y={0} width={800} height={400} fill="#7a6a2f" />}
             <line x1={-400} x2={400} y1={0} y2={0} stroke="#fff" strokeWidth={1.5} />
             {ladder}
           </g>

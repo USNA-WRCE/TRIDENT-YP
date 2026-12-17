@@ -1,0 +1,16 @@
+import { readFileSync } from "node:fs";
+import { Box3, Vector3 } from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { expect, it } from "vitest";
+import { SHIP_MODEL_SCALE } from "../src/components/3d/shipModel";
+
+it("renders the actual ship model at 108 feet long", async () => {
+  const file = readFileSync(new URL("../public/logos/YP_CAD.glb", import.meta.url));
+  const bytes = new ArrayBuffer(file.byteLength);
+  new Uint8Array(bytes).set(file);
+  const model = await new GLTFLoader().parseAsync(bytes, "");
+  model.scene.scale.setScalar(SHIP_MODEL_SCALE);
+  model.scene.rotation.x = -Math.PI / 2;
+  const lengthMeters = new Box3().setFromObject(model.scene).getSize(new Vector3()).z;
+  expect(lengthMeters).toBeCloseTo(108 * 0.3048, 4);
+});

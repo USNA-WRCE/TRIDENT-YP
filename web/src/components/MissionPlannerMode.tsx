@@ -15,7 +15,7 @@ import {
   useMap,
   useMapEvents,
 } from "react-leaflet";
-import type { Command, Vehicle } from "../types";
+import type { Command, MissionPlanPoint, Vehicle } from "../types";
 import { vehicleTrailColor } from "../utils/vehicleStyle";
 import { usePersistentState } from "../hooks/usePersistentState";
 import {
@@ -44,7 +44,7 @@ type Props = {
   onCenterChange: (center: [number, number]) => void;
   mapLayer: { url: string; attribution: string; maxNativeZoom: number };
   vehicles: Vehicle[];
-  missionPlans: Record<string, [number, number][]>;
+  missionPlans: Record<string, MissionPlanPoint[]>;
   waypointMarkers: Record<
     string,
     {

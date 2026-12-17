@@ -1723,7 +1723,11 @@ async def delete_video_stream(vehicle_id: str, authorization: Optional[str] = He
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
     """Return the current server-wide runtime settings."""
-    return {**settings, "yp_role_vehicle_id": _yp_role_vehicle_id}
+    return {
+        **settings,
+        "yp_role_vehicle_id": _yp_role_vehicle_id,
+        "cesium_ion_configured": bool(os.getenv("CESIUM_ION_TOKEN", "").strip()),
+    }
 
 
 @app.post("/api/voice/interpret")
@@ -3420,6 +3424,8 @@ async def route_command(
                 "latitude": float(lat),
                 "longitude": float(lon),
             }
+            if target.get("altitude") is not None:
+                waypoint["altitude"] = float(target["altitude"])
             shared_waypoints[vehicle_id] = waypoint
             await broadcast_ui({"op": "waypoint_overlay", "waypoint": waypoint})
 
@@ -3489,6 +3495,7 @@ async def route_command(
     if cmd_type == "mission_plan":
         mission_points = [
             [float(waypoint["latitude"]), float(waypoint["longitude"])]
+            + ([float(waypoint["altitude"])] if waypoint.get("altitude") is not None else [])
             for waypoint in command.get("waypoints", [])
             if isinstance(waypoint, dict)
             and waypoint.get("latitude") is not None
@@ -3826,6 +3833,7 @@ async def _follow_vehicle_loop(
                     "vehicle_id": vehicle_id,
                     "latitude": target_snapshot["lat"],
                     "longitude": target_snapshot["lon"],
+                    "altitude": target_snapshot["alt"],
                 }
                 shared_waypoints[vehicle_id] = waypoint
                 await broadcast_ui({"op": "waypoint_overlay", "waypoint": waypoint})

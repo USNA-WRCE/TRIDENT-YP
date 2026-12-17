@@ -5,11 +5,19 @@ import react from "@vitejs/plugin-react";
 
 const OPENMCT_DIST = join(__dirname, "node_modules", "openmct", "dist");
 const LEAFLET_DIST = join(__dirname, "node_modules", "leaflet", "dist");
+const CESIUM_DIST = join(__dirname, "node_modules", "cesium", "Build", "Cesium");
 const MIME: Record<string, string> = {
   ".js": "text/javascript",
   ".css": "text/css",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
+  ".wasm": "application/wasm",
+  ".ktx2": "image/ktx2",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
@@ -17,7 +25,7 @@ const MIME: Record<string, string> = {
   ".map": "application/json",
 };
 
-// The Docker image copies OpenMCT and Leaflet to /vendor; mirror that in dev.
+// The Docker image copies OpenMCT, Leaflet, and Cesium to /vendor; mirror that in dev.
 function serveVendor(mount: string, dist: string): Plugin {
   return {
     name: `serve-${mount}`,
@@ -38,7 +46,12 @@ function serveVendor(mount: string, dist: string): Plugin {
 
 export default defineConfig({
   base: process.env.GITHUB_PAGES === "true" ? "/yp_ground_station/" : "/",
-  plugins: [react(), serveVendor("openmct", OPENMCT_DIST), serveVendor("leaflet", LEAFLET_DIST)],
+  plugins: [
+    react(),
+    serveVendor("openmct", OPENMCT_DIST),
+    serveVendor("leaflet", LEAFLET_DIST),
+    serveVendor("cesium", CESIUM_DIST),
+  ],
   // Preserve dynamic-import boundaries. Grouping React/Three manually pulls
   // shared React helpers into the 3D chunk and makes the map preload it.
   server: {
