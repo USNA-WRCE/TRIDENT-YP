@@ -130,6 +130,10 @@ test("3D overlays remain mounted and search grids follow vehicle height", async 
     }));
   });
   await expect.poll(heights).toEqual([{ line: 45, vehicle: 45 }, { line: 34, vehicle: 34 }, { line: 42.1, vehicle: 42.1 }]);
+  const uavModel = await page.evaluate(() => (window as any).overlayTestViewer.entities.getById("vehicle:uav")?.model);
+  expect(uavModel?.uri).toContain("/logos/UAV.glb");
+  expect(uavModel?.scale).toBe(5);
+  expect(uavModel?.minimumPixelSize).toBe(48);
   const missionHeights = () => page.evaluate(() => {
     const entities = (window as any).overlayTestViewer.entities;
     const lineHeights = (id: string) => entities.getById(id).polyline.positions.getValue().filter((_: number, index: number) => index % 3 === 2);

@@ -732,7 +732,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   }, [showSettings, mapMenuExpanded]);
 
   const vehicleList = useMemo(() => Object.values(vehicles).filter((vehicle) => vehicle.position), [vehicles]);
-  const shipVehicles = useMemo(() => vehicleList.filter((vehicle) => vehicle.vehicle_type === "yp"), [vehicleList]);
+  const shipVehicles = useMemo(() => vehicleList.filter((vehicle) => vehicle.vehicle_type === "yp" || vehicle.vehicle_type === "uav"), [vehicleList]);
   const yp = selectYpVehicle(Object.values(vehicles), ypRoleVehicleId);
   const ypGpsLinked = Boolean(yp?.connected);
   const filteredMessages = useMemo(() => filterMessages(messageLog, topicFilters), [messageLog, topicFilters]);

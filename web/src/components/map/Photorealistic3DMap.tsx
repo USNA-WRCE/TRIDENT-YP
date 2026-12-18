@@ -5,7 +5,7 @@ import type { MissionPlanPoint, RelativeWaypoint, Vehicle, VehicleType } from ".
 import { formatHeading, formatKnots } from "../../utils/formatters";
 import { localToGlobalWaypoint } from "../../utils/geo";
 import { vehicleMarkerColor, vehicleTrailColor } from "../../utils/vehicleStyle";
-import { SHIP_MODEL_SCALE, SHIP_MODEL_URL, shipModelHeadingPitchRoll, shipModelOrigin } from "../3d/shipModel";
+import { SHIP_MODEL_SCALE, SHIP_MODEL_URL, UAV_MODEL_MINIMUM_PIXEL_SIZE, UAV_MODEL_SCALE, UAV_MODEL_URL, shipModelHeadingPitchRoll, shipModelOrigin, uavModelHeadingPitchRoll } from "../3d/shipModel";
 import { cameraDistanceToZoom, rewrite3DTileUrl, zoomToCameraDistance, type MapSource } from "./mapScale";
 import { ReadoutRow, readoutForYp } from "./OverlayLayers";
 import type { WaypointMarker } from "./VehicleLayers";
@@ -670,7 +670,8 @@ export function Photorealistic3DMap({
       const type = vehicleTypes.get(entity.id);
       if (retainedEntities.has(entity.id) && !entity.id.startsWith("vehicle:")) continue;
       const isSurfaceVessel = type === "yp" || type === "usv";
-      if (!retainedEntities.has(entity.id) || !type || Boolean(entity.plane) !== (isSurfaceVessel && type !== "yp") || Boolean(entity.model) !== (type === "yp")) {
+      const has3DModel = type === "yp" || type === "uav";
+      if (!retainedEntities.has(entity.id) || !type || Boolean(entity.plane) !== (isSurfaceVessel && type !== "yp") || Boolean(entity.model) !== has3DModel) {
         viewer.entities.remove(entity);
         surfaceVesselStatesRef.current.delete(entity.id);
         polylineStatesRef.current.delete(entity.id);
@@ -905,6 +906,7 @@ export function Photorealistic3DMap({
       if (!vehicle.position) continue;
       const pos = vehicle.position;
       const isSurfaceVessel = vehicle.vehicle_type === "yp" || vehicle.vehicle_type === "usv";
+      const usesDynamicPose = isSurfaceVessel || vehicle.vehicle_type === "uav";
       const existing = viewer.entities.getById(`vehicle:${vehicle.vehicle_id}`);
       const baseHeight = surfaceHeightFor(vehicle);
       const alt = vehicleHeight(vehicle);
@@ -931,11 +933,17 @@ export function Photorealistic3DMap({
 
       const headingRad = Cesium.Math.toRadians(-(vehicle.heading ?? 0));
       const surfaceHeadingRad = -headingRad;
-      const surfaceOrientation = (position: unknown) => {
+      const vehicleOrientation = (position: unknown) => {
         // Cesium applies both glTF Y-up and Z-forward axis conversions.
         const rotation = vehicle.vehicle_type === "yp"
           ? shipModelHeadingPitchRoll(surfaceHeadingRad)
-          : { heading: surfaceHeadingRad, pitch: 0, roll: 0 };
+          : vehicle.vehicle_type === "uav"
+            ? uavModelHeadingPitchRoll(
+                surfaceHeadingRad,
+                Cesium.Math.toRadians(vehicle.pitch ?? 0),
+                Cesium.Math.toRadians(vehicle.roll ?? 0),
+              )
+            : { heading: surfaceHeadingRad, pitch: 0, roll: 0 };
         return Cesium.Transforms.headingPitchRollQuaternion(
           position, new Cesium.HeadingPitchRoll(rotation.heading, rotation.pitch, rotation.roll),
         );
@@ -950,10 +958,10 @@ export function Photorealistic3DMap({
           : "";
 
       if (existing) {
-        if (isSurfaceVessel) {
+        if (usesDynamicPose) {
           const state = surfaceVesselStatesRef.current.get(existing.id)!;
           state.position = position;
-          state.orientation = surfaceOrientation(position);
+          state.orientation = vehicleOrientation(position);
           if (existing.plane) existing.plane.material.image = vehicleGlyphUrl(vehicle.vehicle_type, vehicle.iconColor);
         } else {
           if (!Cesium.Cartesian3.equals(existing.position.getValue(Cesium.JulianDate.now()), position)) {
@@ -967,9 +975,9 @@ export function Photorealistic3DMap({
         continue;
       }
 
-      const surfaceState = isSurfaceVessel ? {
+      const surfaceState = usesDynamicPose ? {
         position,
-        orientation: surfaceOrientation(position),
+        orientation: vehicleOrientation(position),
       } : null;
       if (surfaceState) surfaceVesselStatesRef.current.set(`vehicle:${vehicle.vehicle_id}`, surfaceState);
       // Dynamic positions keep Cesium from repeatedly rebuilding an unready static plane during telemetry updates.
@@ -982,13 +990,17 @@ export function Photorealistic3DMap({
         orientation: surfaceState
           ? new Cesium.CallbackProperty((_time: unknown, result: unknown) => Cesium.Quaternion.clone(surfaceState.orientation, result), false)
           : undefined,
-        model: vehicle.vehicle_type === "yp" ? { uri: SHIP_MODEL_URL, scale: SHIP_MODEL_SCALE } : undefined,
+        model: vehicle.vehicle_type === "yp"
+          ? { uri: SHIP_MODEL_URL, scale: SHIP_MODEL_SCALE }
+          : vehicle.vehicle_type === "uav"
+            ? { uri: UAV_MODEL_URL, scale: UAV_MODEL_SCALE, minimumPixelSize: UAV_MODEL_MINIMUM_PIXEL_SIZE }
+            : undefined,
         plane: vehicle.vehicle_type === "usv" ? {
           plane: new Cesium.Plane(Cesium.Cartesian3.UNIT_Z, 0),
           dimensions: new Cesium.Cartesian2(4, 11),
           material: new Cesium.ImageMaterialProperty({ image: vehicleGlyphUrl(vehicle.vehicle_type, vehicle.iconColor), transparent: true }),
         } : undefined,
-        billboard: !isSurfaceVessel ? {
+        billboard: !usesDynamicPose ? {
           image: vehicleGlyphUrl(vehicle.vehicle_type, vehicle.iconColor),
           width: 42,
           height: 42,

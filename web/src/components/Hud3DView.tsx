@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Vehicle } from "../types";
 import { vehicleMarkerColor } from "../utils/vehicleStyle";
 import type { Hud3DSettings } from "./VehicleHud";
-import { SHIP_MODEL_SCALE, SHIP_MODEL_URL, shipModelHeadingPitchRoll, shipModelOrigin } from "./3d/shipModel";
+import { SHIP_MODEL_SCALE, SHIP_MODEL_URL, UAV_MODEL_MINIMUM_PIXEL_SIZE, UAV_MODEL_SCALE, UAV_MODEL_URL, shipModelHeadingPitchRoll, shipModelOrigin, uavModelHeadingPitchRoll } from "./3d/shipModel";
 import { createPhotorealisticTileset, installCesium3DTileProxy, loadCesiumRuntime } from "./map/Photorealistic3DMap";
 import { hudCameraPose } from "./hudCamera";
 
@@ -64,7 +64,8 @@ export default function Hud3DView({ vehicle, shipVehicles, settings }: { vehicle
         const updateShips = () => {
           if (activeViewer.isDestroyed()) return;
           const ships = shipVehiclesRef.current.filter((ship) =>
-            ship.vehicle_type === "yp" && ship.position &&
+            ship.vehicle_id !== vehicleRef.current.vehicle_id &&
+            (ship.vehicle_type === "yp" || ship.vehicle_type === "uav") && ship.position &&
             Number.isFinite(ship.position.latitude) && Math.abs(ship.position.latitude) <= 90 &&
             Number.isFinite(ship.position.longitude) && Math.abs(ship.position.longitude) <= 180,
           );
@@ -80,9 +81,20 @@ export default function Hud3DView({ vehicle, shipVehicles, settings }: { vehicle
           for (const ship of ships) {
             if (!ship.position) continue;
             const heading = ship.heading != null && Number.isFinite(ship.heading) ? ship.heading : 0;
-            const origin = shipModelOrigin(ship.position.latitude, ship.position.longitude, heading);
-            const position = Cesium.Cartesian3.fromDegrees(origin.longitude, origin.latitude, (shipHeights.get(ship.vehicle_id) ?? surfaceHeight) + 0.1);
-            const rotation = shipModelHeadingPitchRoll(Cesium.Math.toRadians(heading));
+            const isYp = ship.vehicle_type === "yp";
+            const origin = isYp
+              ? shipModelOrigin(ship.position.latitude, ship.position.longitude, heading)
+              : ship.position;
+            const baseHeight = isYp ? (shipHeights.get(ship.vehicle_id) ?? surfaceHeight) : surfaceHeight;
+            const heightOffset = isYp ? 0.1 : (ship.position.altitude ?? 0);
+            const position = Cesium.Cartesian3.fromDegrees(origin.longitude, origin.latitude, baseHeight + heightOffset);
+            const rotation = isYp
+              ? shipModelHeadingPitchRoll(Cesium.Math.toRadians(heading))
+              : uavModelHeadingPitchRoll(
+                  Cesium.Math.toRadians(heading),
+                  Cesium.Math.toRadians(ship.pitch ?? 0),
+                  Cesium.Math.toRadians(ship.roll ?? 0),
+                );
             const orientation = Cesium.Transforms.headingPitchRollQuaternion(
               position, new Cesium.HeadingPitchRoll(rotation.heading, rotation.pitch, rotation.roll),
             );
@@ -102,7 +114,9 @@ export default function Hud3DView({ vehicle, shipVehicles, settings }: { vehicle
               name: ship.vehicle_id,
               position: new Cesium.CallbackPositionProperty((_time: unknown, result: unknown) => Cesium.Cartesian3.clone(state.position, result), false),
               orientation: new Cesium.CallbackProperty((_time: unknown, result: unknown) => Cesium.Quaternion.clone(state.orientation, result), false),
-              model: { uri: SHIP_MODEL_URL, scale: SHIP_MODEL_SCALE },
+              model: isYp
+                ? { uri: SHIP_MODEL_URL, scale: SHIP_MODEL_SCALE }
+                : { uri: UAV_MODEL_URL, scale: UAV_MODEL_SCALE, minimumPixelSize: UAV_MODEL_MINIMUM_PIXEL_SIZE },
               point: {
                 pixelSize: 8, color: Cesium.Color.fromCssColorString(vehicleMarkerColor(ship)),
                 outlineColor: Cesium.Color.WHITE, outlineWidth: 1.5, disableDepthTestDistance: Number.POSITIVE_INFINITY,
@@ -139,6 +153,7 @@ export default function Hud3DView({ vehicle, shipVehicles, settings }: { vehicle
           if (activeViewer.isDestroyed() || surfaceHeight == null) return;
           const excluded = [...activeViewer.entities.values];
           for (const ship of shipVehiclesRef.current) {
+            if (ship.vehicle_type !== "yp") continue;
             if (!ship.position || !Number.isFinite(ship.position.latitude) || Math.abs(ship.position.latitude) > 90 ||
                 !Number.isFinite(ship.position.longitude) || Math.abs(ship.position.longitude) > 180) continue;
             const height = activeViewer.scene.sampleHeight(Cesium.Cartographic.fromDegrees(ship.position.longitude, ship.position.latitude), excluded);
