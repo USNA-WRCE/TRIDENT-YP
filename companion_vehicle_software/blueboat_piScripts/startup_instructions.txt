@@ -1,0 +1,29 @@
+rtsp://192.168.2.2:8554/video_svs_cam
+
+command line syntax to start mavproxy feed for QGroundControl debugging
+
+mavproxy.py --master=udpin:192.168.2.105:14550 --out=udpout:10.10.130.2:14550
+
+
+Blueboat startup process:
+
+1) start mavproxy service to bridge between blueboat WiFi and wider Wifi network
+mavproxy.py --master=udpin:192.168.2.105:14550 --out=udpout:192.168.0.126:14550
+* master is the blueboat raspberry pi located at 192.168.2.105:14550
+* output is the IP address of the py running this code, port 14550
+
+
+2) Activate virtual environment in ypendpoint directory
+source venv/bin/activate
+
+3) Run mediamtx server to bridge video to GCS network
+./mediamtx mediamtx.yml
+* mediamtx.yml has configuration parameters, ensure webrtcAdditionalHosts parameter includes the pi's IP address
+
+note: mediamtx bridges the RTSP feed coming from 192.168.2.2:8554/video_svs_cam to the webRTC stream on the GCS network at address <IP-ADDRESS>:8889/blueboat
+
+4) Run blueboat_bridge_wServer.py
+Navigate to <PI IP-ADDRESS>:8080 to specify GCS ip address, set video streaming IP, and mavlink address parameters as needed
+* ensure that the IP address of GCS matches IP address of computer running GCS server
+
+video address
