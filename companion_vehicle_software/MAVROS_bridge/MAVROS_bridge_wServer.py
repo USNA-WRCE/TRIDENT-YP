@@ -92,6 +92,11 @@ DEFAULT_SUBSCRIPTIONS: list[tuple[str, str]] = [
 
 SETPOINT_TOPIC = "/mavros/setpoint_raw/global"
 SETPOINT_TYPE = "mavros_msgs/GlobalPositionTarget"
+LOCAL_SETPOINT_TOPIC = "/mavros/setpoint_raw/local"
+LOCAL_SETPOINT_TYPE = "mavros_msgs/PositionTarget"
+LOCAL_FRAME_NED = 1
+VELOCITY_AND_YAW_MASK = 0b100111000111
+YAW_ONLY_MASK = 0b100111111111
 
 
 # --- CONFIG MANAGEMENT ---
@@ -415,6 +420,7 @@ class Bridge:
 
     async def setup_rosbridge(self) -> None:
         await self.ros_send({"op": "advertise", "topic": SETPOINT_TOPIC, "type": SETPOINT_TYPE})
+        await self.ros_send({"op": "advertise", "topic": LOCAL_SETPOINT_TOPIC, "type": LOCAL_SETPOINT_TYPE})
         
         # 1. Set our active subscriptions strictly to the defaults
         self.topic_types = dict(DEFAULT_SUBSCRIPTIONS)
@@ -615,6 +621,20 @@ class Bridge:
                     "mavros_msgs/CommandTOL",
                     {"min_pitch": 0.0, "yaw": 0.0, "latitude": 0.0, "longitude": 0.0, "altitude": altitude_m},
                 )
+            elif cmd_type == "set_velocity":
+                await self.ros_send({
+                    "op": "publish",
+                    "topic": LOCAL_SETPOINT_TOPIC,
+                    "type": LOCAL_SETPOINT_TYPE,
+                    "msg": local_velocity_target(command),
+                })
+            elif cmd_type == "set_heading":
+                await self.ros_send({
+                    "op": "publish",
+                    "topic": LOCAL_SETPOINT_TOPIC,
+                    "type": LOCAL_SETPOINT_TYPE,
+                    "msg": local_heading_target(command),
+                })
 
     async def run_tracked(self, behavior: str, coro: Any) -> None:
         # A cancelled task was superseded by a newer command, which owns the behavior now.
@@ -795,7 +815,9 @@ class Bridge:
             print("[WARN] set_mode missing mode field")
             return
         mode_str = str(mode).upper()
-        if mode_str in ["RTL", "LAND", "LOITER", "MISSION", "TAKEOFF"]:
+        if mode_str == "GUIDED":
+            custom_mode = "OFFBOARD"
+        elif mode_str in ["RTL", "LAND", "LOITER", "MISSION", "TAKEOFF"]:
             custom_mode = f"AUTO.{mode_str}"
         elif mode_str in ["OFFBOARD", "STABILIZED", "ALTITUDE_CONTROL", "POSITION_CONTROL", "MANUAL"]:
             custom_mode = mode_str
@@ -1092,6 +1114,37 @@ def global_position_target(
         "velocity": velocity or {"x": 0.0, "y": 0.0, "z": 0.0},
         "acceleration_or_force": {"x": 0.0, "y": 0.0, "z": 0.0},
         "yaw": yaw_rad,
+        "yaw_rate": 0.0,
+    }
+
+
+def local_velocity_target(command: dict[str, Any]) -> dict[str, Any]:
+    vn = float(command.get("velocity_north_ms", 0.0))
+    ve = float(command.get("velocity_east_ms", 0.0))
+    vd = float(command.get("velocity_down_ms", 0.0))
+    yaw_enu_rad = math.radians((90.0 - float(command.get("heading_deg", 0.0))) % 360.0)
+    return {
+        "header": ros_header("map"),
+        "coordinate_frame": LOCAL_FRAME_NED,
+        "type_mask": VELOCITY_AND_YAW_MASK,
+        "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "velocity": {"x": ve, "y": vn, "z": -vd},
+        "acceleration_or_force": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "yaw": yaw_enu_rad,
+        "yaw_rate": 0.0,
+    }
+
+
+def local_heading_target(command: dict[str, Any]) -> dict[str, Any]:
+    yaw_enu_rad = math.radians((90.0 - float(command.get("heading_deg", 0.0))) % 360.0)
+    return {
+        "header": ros_header("map"),
+        "coordinate_frame": LOCAL_FRAME_NED,
+        "type_mask": YAW_ONLY_MASK,
+        "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "acceleration_or_force": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "yaw": yaw_enu_rad,
         "yaw_rate": 0.0,
     }
 

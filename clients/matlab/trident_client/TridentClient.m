@@ -265,6 +265,27 @@ classdef TridentClient < handle
             ack = obj.send_command(vehicle_id, cmd);
         end
 
+        function ack = set_velocity_ned(obj, vehicle_id, vn_ms, ve_ms, vd_ms, heading_deg)
+            %set_velocity_ned Command a velocity in the local NED frame (m/s) and an independent yaw heading.
+            %   vn_ms is positive North, ve_ms positive East, and vd_ms positive Down (default 0).
+            %   heading_deg is an optional true-north nose heading in degrees. Vehicles must be in a
+            %   guided/offboard mode and the autopilot drops the setpoint after a few seconds, so call
+            %   this repeatedly (a few Hz) from a control loop.
+            if nargin < 5 || isempty(vd_ms)
+                vd_ms = 0.0;
+            end
+            cmd = struct( ...
+                'type', 'set_velocity_ned', ...
+                'vn_ms', double(vn_ms), ...
+                've_ms', double(ve_ms), ...
+                'vd_ms', double(vd_ms) ...
+            );
+            if nargin >= 6 && ~isempty(heading_deg)
+                cmd.heading_deg = double(heading_deg);
+            end
+            ack = obj.send_command(vehicle_id, cmd);
+        end
+
         function ack = set_heading(obj, vehicle_id, heading_deg)
             %set_heading Point the vehicle at a true-north heading.
             ack = obj.send_command(vehicle_id, struct('type', 'set_heading', 'heading_deg', double(heading_deg)));

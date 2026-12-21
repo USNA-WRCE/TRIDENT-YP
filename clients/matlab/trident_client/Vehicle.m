@@ -68,6 +68,10 @@ classdef Vehicle < handle
             ack = obj.client.set_velocity(obj.vehicle_id, speed_ms, heading_deg, varargin{:});
         end
 
+        function ack = set_velocity_ned(obj, vn_ms, ve_ms, varargin)
+            ack = obj.client.set_velocity_ned(obj.vehicle_id, vn_ms, ve_ms, varargin{:});
+        end
+
         function ack = set_heading(obj, heading_deg)
             ack = obj.client.set_heading(obj.vehicle_id, heading_deg);
         end

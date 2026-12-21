@@ -29,6 +29,25 @@ class CommandNormalizationTests(unittest.TestCase):
         self.assertAlmostEqual(command["velocity_north_ms"], 0.0, places=6)
         self.assertAlmostEqual(command["velocity_east_ms"], 2.0)
 
+    def test_velocity_ned_supports_decoupled_heading(self):
+        command = normalize_api_command({
+            "type": "set_velocity_ned", "vn_ms": 3.0, "ve_ms": -4.0, "vd_ms": 0.5, "heading_deg": 450,
+        })
+        self.assertEqual(command["type"], "set_velocity")
+        self.assertAlmostEqual(command["speed_ms"], 5.0)
+        self.assertAlmostEqual(command["heading_deg"], 90.0)
+        self.assertAlmostEqual(command["vertical_ms"], -0.5)
+        self.assertAlmostEqual(command["velocity_north_ms"], 3.0)
+        self.assertAlmostEqual(command["velocity_east_ms"], -4.0)
+        self.assertAlmostEqual(command["velocity_down_ms"], 0.5)
+
+        default_heading = normalize_api_command({"type": "set_velocity_ned", "vn_ms": 0.0, "ve_ms": 2.0})
+        self.assertAlmostEqual(default_heading["heading_deg"], 90.0)
+        self.assertAlmostEqual(default_heading["velocity_down_ms"], 0.0)
+
+        with self.assertRaises(CommandValidationError):
+            normalize_api_command({"type": "set_velocity_ned", "vn_ms": 40.0, "ve_ms": 40.0})
+
     def test_rc_override_requires_valid_channels_and_pwm(self):
         self.assertEqual(normalize_api_command({"type": "rc_override", "channels": {"1": 1500, 3: 0}})["channels"], {"1": 1500, "3": 0})
         for channels in ({}, {"0": 1500}, {"19": 1500}, {"1": 500}, {"1": 3000}, {"x": 1500}):

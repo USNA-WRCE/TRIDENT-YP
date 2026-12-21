@@ -15,6 +15,7 @@ COMMAND_PERMISSIONS: dict[str, str] = {
     "waypoint": "send_waypoint",
     "trajectory": "send_waypoint",
     "set_velocity": "send_waypoint",
+    "set_velocity_ned": "send_waypoint",
     "set_heading": "send_waypoint",
     "rtb": "send_rtb",
     "land_on_boat": "send_rtb",
@@ -230,12 +231,39 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
             raise CommandValidationError("mode must be a non-empty string of at most 32 characters")
         return {"type": cmd_type, "mode": mode.strip()}
 
-    if cmd_type == "set_velocity":
+    if cmd_type in ("set_velocity", "set_velocity_ned"):
+        has_ned = any(
+            key in raw for key in ("vn_ms", "ve_ms", "vd_ms", "velocity_north_ms", "velocity_east_ms", "velocity_down_ms")
+        )
+        if cmd_type == "set_velocity_ned" or has_ned:
+            vn_raw = raw.get("vn_ms") if "vn_ms" in raw else raw.get("velocity_north_ms")
+            ve_raw = raw.get("ve_ms") if "ve_ms" in raw else raw.get("velocity_east_ms")
+            vd_raw = raw.get("vd_ms") if "vd_ms" in raw else raw.get("velocity_down_ms", 0.0)
+            vn = _number(vn_raw, "vn_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
+            ve = _number(ve_raw, "ve_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
+            vd = _number(vd_raw, "vd_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
+            speed = math.hypot(vn, ve)
+            if speed > MAX_SPEED_MS:
+                raise CommandValidationError(f"horizontal speed must be <= {MAX_SPEED_MS:g}")
+            heading_raw = raw.get("heading_deg")
+            if heading_raw is None:
+                heading = math.degrees(math.atan2(ve, vn)) % 360.0 if speed > 0.0 else 0.0
+            else:
+                heading = _number(heading_raw, "heading_deg") % 360.0
+            return {
+                "type": "set_velocity",
+                "speed_ms": speed,
+                "heading_deg": heading,
+                "vertical_ms": -vd,
+                "velocity_north_ms": vn,
+                "velocity_east_ms": ve,
+                "velocity_down_ms": vd,
+            }
         speed = _number(raw.get("speed_ms"), "speed_ms", minimum=0.0, maximum=MAX_SPEED_MS)
         heading = _number(raw.get("heading_deg"), "heading_deg") % 360.0
         vertical = _number(raw.get("vertical_ms", 0.0), "vertical_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
         return {
-            "type": cmd_type,
+            "type": "set_velocity",
             "speed_ms": speed,
             "heading_deg": heading,
             "vertical_ms": vertical,

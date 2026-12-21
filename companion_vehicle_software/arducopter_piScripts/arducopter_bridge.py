@@ -11,6 +11,7 @@ from pymavlink import mavutil
 import websockets
 
 import sar_missions
+from yp_common import direct_control
 from yp_common.landing import LandStepController
 from yp_common.telemetry import (
     BEHAVIOR_ABSOLUTE_MISSION,
@@ -696,6 +697,12 @@ async def telemetry_loop() -> None:
                                     print(f"[INFO] Set vehicle mode to {mode}")
                                 else:
                                     print("[ERROR] set_mode command missing mode field.")
+                            elif cmd_type == "set_velocity":
+                                direct_control.send_velocity(master, mavutil, command_data)
+                            elif cmd_type == "set_heading":
+                                direct_control.send_heading(master, mavutil, command_data)
+                            elif cmd_type == "rc_override":
+                                direct_control.send_rc_override(master, command_data)
 
                     except json.JSONDecodeError:
                         print("[WARNING] Server response was not valid JSON.")

@@ -75,6 +75,12 @@ classdef ClientTests < matlab.unittest.TestCase
             testCase.client.set_velocity('boat-01', 2, 90);
             testCase.verifyEqual(testCase.last_body, struct('type', 'set_velocity', 'speed_ms', 2, 'heading_deg', 90, 'vertical_ms', 0.0));
 
+            testCase.client.set_velocity_ned('uav-01', 3, -1, 0.5, 180);
+            testCase.verifyEqual(testCase.last_body, struct('type', 'set_velocity_ned', 'vn_ms', 3, 've_ms', -1, 'vd_ms', 0.5, 'heading_deg', 180));
+
+            testCase.client.vehicle('uav-01').set_velocity_ned(2, 0);
+            testCase.verifyEqual(testCase.last_body, struct('type', 'set_velocity_ned', 'vn_ms', 2, 've_ms', 0, 'vd_ms', 0.0));
+
             ch = containers.Map({1}, {1500});
             testCase.client.rc_override('boat-01', ch);
             testCase.verifyEqual(testCase.last_body.type, 'rc_override');

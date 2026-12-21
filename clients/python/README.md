@@ -33,6 +33,7 @@ yp.ship_relative_circle("apache-1", "yp-1", radius_m=30, waypoint_count=12, alti
 yp.search_grid("apache-1", 38.98, -76.48, grid_size_m=200)
 yp.set_mode("blueboat-1", "GUIDED")
 yp.set_velocity("blueboat-1", speed_ms=2.0, heading_deg=270)
+yp.set_velocity_ned("arducopter-uav", vn_ms=3.0, ve_ms=0.0, vd_ms=0.0, heading_deg=90)
 yp.set_heading("blueboat-1", 90)
 yp.rc_override("blueboat-1", {1: 1500, 3: 1650})   # needs the rc_override permission
 yp.release_rc("blueboat-1")

@@ -57,6 +57,12 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(sent["loop_count"], 2)
         self.client.set_velocity("boat-01", 2, 90)
         self.assertEqual(self.sent(), {"type": "set_velocity", "speed_ms": 2, "heading_deg": 90, "vertical_ms": 0.0})
+        self.client.set_velocity_ned("uav-01", 3.0, -1.0, 0.5, heading_deg=180)
+        self.assertEqual(self.sent(), {
+            "type": "set_velocity_ned", "vn_ms": 3.0, "ve_ms": -1.0, "vd_ms": 0.5, "heading_deg": 180,
+        })
+        self.client.vehicle("uav-01").set_velocity_ned(2.0, 0.0)
+        self.assertEqual(self.sent(), {"type": "set_velocity_ned", "vn_ms": 2.0, "ve_ms": 0.0, "vd_ms": 0.0})
         self.client.rc_override("boat-01", {1: 1500})
         self.assertEqual(self.sent(), {"type": "rc_override", "channels": {"1": 1500}})
         self.client.release_rc("boat-01", [1, 3])

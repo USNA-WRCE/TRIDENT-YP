@@ -18,7 +18,7 @@ from aiohttp import web
 from pymavlink import mavutil
 import websockets
 
-from yp_common import behaviors_agnostic
+from yp_common import behaviors_agnostic, direct_control
 from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from yp_common.geometry import (
     bearing_degrees as _bearing_degrees,
@@ -1128,7 +1128,7 @@ async def telemetry_loop(current_config: dict) -> None:
                             if cmd_type != "rtcm_data":
                                 behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
 
-                            sar_gen = _supersede_sar_threads() if cmd_type in ("rtb_follow", "land_on_boat_step", "waypoint", "search_grid", "mob", "cancel_sar") else None
+                            sar_gen = _supersede_sar_threads() if cmd_type in ("rtb_follow", "land_on_boat_step", "waypoint", "search_grid", "mob", "cancel_sar", "set_velocity", "set_heading", "rc_override") else None
 
                             if cmd_type == "rtb_follow":
                                 follow_yp_velocity(master, command_data)
@@ -1171,6 +1171,12 @@ async def telemetry_loop(current_config: dict) -> None:
                                 threading.Thread(target=_run_mission_plan, args=(master, command_data["waypoints"], bool(command_data.get("auto_arm_start", True)), bool(command_data.get("force_guided_on_complete", False))), daemon=True).start()
                             elif cmd_type == "set_mode" and command_data.get("mode"):
                                 set_px4_mode(master, command_data["mode"])
+                            elif cmd_type == "set_velocity":
+                                direct_control.send_velocity(master, mavutil, command_data)
+                            elif cmd_type == "set_heading":
+                                direct_control.send_heading(master, mavutil, command_data)
+                            elif cmd_type == "rc_override":
+                                direct_control.send_rc_override(master, command_data)
                     except json.JSONDecodeError: pass
                 except asyncio.TimeoutError: 
                     pass
