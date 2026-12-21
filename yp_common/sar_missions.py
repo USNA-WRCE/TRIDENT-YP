@@ -614,6 +614,7 @@ def stream_waypoints_guided(
     stop_event: Optional = None,
     telemetry_callback: Optional[Callable[[object], None]] = None,
     surface_vehicle: Optional[bool] = None,
+    guided_takeoff: bool = False,
 ) -> bool:
     """
     Stream waypoints one at a time in GUIDED mode (chasing-the-carrot pattern).
@@ -673,37 +674,52 @@ def stream_waypoints_guided(
         return None, None, None
 
     # ---- Initial setup ----
+    if stop_event and stop_event.is_set():
+        return False
     if include_takeoff and not is_surface:
-        # Upload a minimal 2-waypoint takeoff-only mission.  Much smaller than a
-        # full grid upload so far less likely to fail over a lossy radio link.
-        start_lat, start_lon = waypoints[0][0], waypoints[0][1]
-        takeoff_data = [
-            (
-                start_lat, start_lon, 0.0,
-                mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED,
-                2.0, climb_speed_ms, -1.0, 0.0,
-            ),
-            (
-                start_lat, start_lon, takeoff_altitude_m,
-                mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
-                0.0, 0.0, 0.0, float("nan"),
-            ),
-        ]
-        if not upload_mission(master, takeoff_data):
-            logger.error("Streaming: minimal takeoff mission upload failed")
-            return False
+        if guided_takeoff:
+            set_mode(master, "GUIDED", wait_for_ack=False)
+            if stop_event and stop_event.is_set():
+                return False
+            if not arm_vehicle(master, force=force_arm):
+                logger.error("Streaming: arming failed")
+                return False
+            if stop_event and stop_event.is_set():
+                return False
+            master.mav.command_long_send(
+                master.target_system, master.target_component,
+                mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0,
+                0, 0, 0, float("nan"), 0, 0, takeoff_altitude_m,
+            )
+        else:
+            start_lat, start_lon = waypoints[0][0], waypoints[0][1]
+            takeoff_data = [
+                (
+                    start_lat, start_lon, 0.0,
+                    mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED,
+                    2.0, climb_speed_ms, -1.0, 0.0,
+                ),
+                (
+                    start_lat, start_lon, takeoff_altitude_m,
+                    mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
+                    0.0, 0.0, 0.0, float("nan"),
+                ),
+            ]
+            if not upload_mission(master, takeoff_data):
+                logger.error("Streaming: minimal takeoff mission upload failed")
+                return False
 
-        set_mode(master, "GUIDED", wait_for_ack=False)
-        time.sleep(0.2)
-        if not arm_vehicle(master, force=force_arm):
-            logger.error("Streaming: arming failed")
-            return False
-        time.sleep(0.2)
-        set_mode(master, "AUTO", wait_for_ack=False)
-        time.sleep(0.2)
-        if not start_mission(master):
-            logger.error("Streaming: mission start failed")
-            return False
+            set_mode(master, "GUIDED", wait_for_ack=False)
+            time.sleep(0.2)
+            if not arm_vehicle(master, force=force_arm):
+                logger.error("Streaming: arming failed")
+                return False
+            time.sleep(0.2)
+            set_mode(master, "AUTO", wait_for_ack=False)
+            time.sleep(0.2)
+            if not start_mission(master):
+                logger.error("Streaming: mission start failed")
+                return False
 
         logger.info(f"Streaming: waiting for takeoff to {takeoff_altitude_m:.0f} m")
         takeoff_deadline = time.monotonic() + 180.0

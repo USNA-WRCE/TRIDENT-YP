@@ -19,6 +19,7 @@ from pymavlink import mavutil
 import websockets
 
 from yp_common import behaviors_agnostic
+from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from yp_common.geometry import (
     bearing_degrees as _bearing_degrees,
     destination_point as _destination_point,
@@ -102,6 +103,7 @@ SAR_CLIMB_SPEED_MS = float(os.getenv("SAR_CLIMB_SPEED_MS", "8.0"))
 SAR_INCLUDE_TAKEOFF = os.getenv("SAR_INCLUDE_TAKEOFF", "true").lower() != "false"
 SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
+SEARCH_ARRIVAL_RADIUS_M = float(os.getenv("SEARCH_ARRIVAL_RADIUS_M", os.getenv("SAR_ARRIVAL_RADIUS_M", "5.0")))
 
 _sar_mission_lock = threading.Lock()
 _sar_stop_event = threading.Event()
@@ -879,19 +881,19 @@ def _run_single_waypoint(master, lat, lon, alt, gen=None):
             behavior_tracker.finish(BEHAVIOR_WAYPOINT)
             behavior_tracker.finish(BEHAVIOR_RETURN_TO_BOAT)
 
-def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m: float, altitude_m: float, gen=None) -> None:
+def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m: float, altitude_m: float, gen=None, bounded_command=None) -> None:
     if VEHICLE_TYPE in ["usv", "ugv"]: altitude_m = 0.0
     with _sar_mission_lock:
         if gen is not None and gen != _sar_generation:
             return
         _sar_stop_event.clear()
         try:
-            waypoints = behaviors_agnostic.calculate_search_grid_waypoints(lat, lon, grid_size_m, swath_m, altitude_m)
+            waypoints = bounded_search_waypoints(bounded_command, altitude_m) if bounded_command is not None else behaviors_agnostic.calculate_search_grid_waypoints(lat, lon, grid_size_m, swath_m, altitude_m)
             
             if SAR_INCLUDE_TAKEOFF and VEHICLE_TYPE not in ["usv", "ugv"]:
                 _execute_takeoff_raw(master, altitude_m)
                 
-            _stream_waypoints_offboard(master, waypoints, SAR_ARRIVAL_RADIUS_M)
+            _stream_waypoints_offboard(master, waypoints, SEARCH_ARRIVAL_RADIUS_M)
             _loiter_if_completed(master)
         except Exception as exc: 
             print(f"SAR Error: {exc}")
@@ -1142,6 +1144,8 @@ async def telemetry_loop(current_config: dict) -> None:
                                     args=(master, command_data["target"]["latitude"], command_data["target"]["longitude"], command_data["target"]["altitude"], sar_gen), 
                                     daemon=True
                                     ).start()
+                            elif cmd_type == "search_grid" and is_bounded_search(command_data):
+                                threading.Thread(target=_run_search_grid, args=(master, 0, 0, 0, 0, float(command_data.get("altitude_m", 30)), sar_gen, command_data), daemon=True).start()
                             elif cmd_type == "search_grid" and None not in (command_data.get("lat"), command_data.get("lon")):
                                 threading.Thread(target=_run_search_grid, args=(master, float(command_data["lat"]), float(command_data["lon"]), float(command_data.get("grid_size_m", 200)), float(command_data.get("swath_m", 20)), float(command_data.get("altitude_m", 30)), sar_gen), daemon=True).start()
                             elif cmd_type == "mob" and len(command_data.get("track_points", [])) >= 2:

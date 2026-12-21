@@ -25,6 +25,7 @@ from pymavlink import mavutil
 import websockets
 
 import sar_missions
+from yp_common.search_commands import is_bounded_search
 from yp_common.telemetry import (
     BEHAVIOR_ABSOLUTE_MISSION,
     BEHAVIOR_IDLE,
@@ -996,6 +997,10 @@ async def handle_command(master, ws, vehicle_id: str, server_msg: dict) -> None:
             goto_waypoint(master, float(lat), float(lon), alt)
 
     elif cmd_type == "search_grid":
+        if is_bounded_search(command_data):
+            print(f"[SAR] Bounded search rejected: fixed-wing streaming is unsupported (minimum swath {PLANE_MIN_SWATH_M:g}m).")
+            behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
+            return
         lat, lon = command_data.get("lat"), command_data.get("lon")
         if None in (lat, lon):
             print("[ERROR] search_grid command missing lat/lon.")

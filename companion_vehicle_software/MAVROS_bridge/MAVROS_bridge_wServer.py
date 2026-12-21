@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 
 from yp_common import behaviors_agnostic
+from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from yp_common.geometry import (
     bearing_degrees as _bearing_degrees,
     distance_m as _distance_m,
@@ -676,6 +677,15 @@ class Bridge:
             asyncio.create_task(self.enter_offboard_after_setpoints())
 
     async def handle_search_grid(self, command: dict[str, Any]) -> None:
+        if is_bounded_search(command):
+            try:
+                surface = str(config.get("vehicle_type", "uav")) in ("usv", "ugv")
+                waypoints = bounded_search_waypoints(command, 0.0 if surface else None)
+            except (TypeError, ValueError) as exc:
+                print(f"[SAR] Bounded search rejected: {exc}")
+                return
+            await self.stream_waypoints(waypoints, arrival_radius=5.0)
+            return
         lat = float(command.get("lat", 0))
         lon = float(command.get("lon", 0))
         grid_size_m = float(command.get("grid_size_m", 200))
@@ -683,7 +693,7 @@ class Bridge:
         altitude_m = float(command.get("altitude_m", 30))
 
         waypoints = behaviors_agnostic.calculate_search_grid_waypoints(lat, lon, grid_size_m, swath_m, altitude_m)
-        await self.stream_waypoints(waypoints, arrival_radius=10.0)
+        await self.stream_waypoints(waypoints, arrival_radius=5.0)
 
     async def handle_mob(self, command: dict[str, Any]) -> None:
         track_points = command.get("track_points", [])
