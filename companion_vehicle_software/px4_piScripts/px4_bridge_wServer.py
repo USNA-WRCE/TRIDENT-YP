@@ -103,6 +103,7 @@ SAR_CLIMB_SPEED_MS = float(os.getenv("SAR_CLIMB_SPEED_MS", "8.0"))
 SAR_INCLUDE_TAKEOFF = os.getenv("SAR_INCLUDE_TAKEOFF", "true").lower() != "false"
 SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
+SEARCH_ARRIVAL_RADIUS_M = float(os.getenv("SEARCH_ARRIVAL_RADIUS_M", os.getenv("SAR_ARRIVAL_RADIUS_M", "5.0")))
 
 _sar_mission_lock = threading.Lock()
 _sar_stop_event = threading.Event()
@@ -892,7 +893,7 @@ def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m
             if SAR_INCLUDE_TAKEOFF and VEHICLE_TYPE not in ["usv", "ugv"]:
                 _execute_takeoff_raw(master, altitude_m)
                 
-            _stream_waypoints_offboard(master, waypoints, SAR_ARRIVAL_RADIUS_M)
+            _stream_waypoints_offboard(master, waypoints, SEARCH_ARRIVAL_RADIUS_M)
             _loiter_if_completed(master)
         except Exception as exc: 
             print(f"SAR Error: {exc}")

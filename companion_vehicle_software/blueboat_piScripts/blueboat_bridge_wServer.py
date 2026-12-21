@@ -96,6 +96,7 @@ SAR_CLIMB_SPEED_MS = float(os.getenv("SAR_CLIMB_SPEED_MS", "8.0"))
 SAR_INCLUDE_TAKEOFF = os.getenv("SAR_INCLUDE_TAKEOFF", "false").lower() != "false"
 SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
+SEARCH_ARRIVAL_RADIUS_M = float(os.getenv("SEARCH_ARRIVAL_RADIUS_M", os.getenv("SAR_ARRIVAL_RADIUS_M", "5.0")))
 
 _sar_mission_lock = threading.Lock()
 _sar_generation = 0
@@ -701,7 +702,7 @@ def _run_bounded_search(master, command: dict, generation: int) -> None:
                 master, waypoints, include_takeoff=SAR_INCLUDE_TAKEOFF and not is_surface,
                 takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS,
                 force_arm=SAR_INCLUDE_TAKEOFF and not is_surface,
-                arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event,
+                arrival_radius_m=SEARCH_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event,
                 telemetry_callback=_capture_sar_telemetry, surface_vehicle=is_surface, guided_takeoff=True,
             )
         except Exception as exc:
@@ -715,7 +716,7 @@ def _run_search_grid(master, lat: float, lon: float, grid_size_m: float, swath_m
     with _sar_mission_lock:
         _sar_stop_event.clear()
         try:
-            sar_missions.execute_search_grid_streaming(master, lat, lon, grid_size_m, swath_m, altitude_m, include_takeoff=SAR_INCLUDE_TAKEOFF, takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS, arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry)
+            sar_missions.execute_search_grid_streaming(master, lat, lon, grid_size_m, swath_m, altitude_m, include_takeoff=SAR_INCLUDE_TAKEOFF, takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS, arrival_radius_m=SEARCH_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event, telemetry_callback=_capture_sar_telemetry)
         except Exception as exc: pass
         finally:
             if not _sar_stop_event.is_set(): behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)

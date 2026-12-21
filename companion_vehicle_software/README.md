@@ -35,6 +35,9 @@ mission. ArduPlane, Apache V2, the lightweight PX4 MAVROS service, and UMAA do
 not support bounded search and reject it. ArduPlane's minimum swath constraint
 still applies to its legacy searches. A server delivery acknowledgement does
 not confirm that a bridge accepted or executed a command; check bridge logs.
+The ArduCopter, BlueBoat, and PX4 web-server bridges default to a 5 m search
+waypoint arrival radius. Set `SEARCH_ARRIVAL_RADIUS_M` to override it; if unset,
+an existing `SAR_ARRIVAL_RADIUS_M` setting still applies.
 
 The Apache bridge reads corrected water depth from the CHCNAV hydrographic TCP
 stream independently of MAVLink. The default endpoint is `192.168.53.254:30001`;

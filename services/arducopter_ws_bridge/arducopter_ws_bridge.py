@@ -51,6 +51,7 @@ SAR_INCLUDE_TAKEOFF = os.getenv("SAR_INCLUDE_TAKEOFF", "true").lower() != "false
 SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 # Arrival radius used by the streaming carrot-chase loop (metres)
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
+SEARCH_ARRIVAL_RADIUS_M = float(os.getenv("SEARCH_ARRIVAL_RADIUS_M", os.getenv("SAR_ARRIVAL_RADIUS_M", "5.0")))
 
 # Held by SAR mission threads so the telemetry loop skips MAVLink reads during
 # blocking mission upload / arm / start sequences.
@@ -784,7 +785,7 @@ def _run_bounded_search(master, command: dict, generation: int) -> None:
                 master, waypoints, include_takeoff=SAR_INCLUDE_TAKEOFF and not surface,
                 takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS,
                 force_arm=SAR_INCLUDE_TAKEOFF and not surface,
-                arrival_radius_m=SAR_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event,
+                arrival_radius_m=SEARCH_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event,
                 telemetry_callback=_capture_sar_telemetry, surface_vehicle=surface, guided_takeoff=True,
             )
         except Exception as exc:
@@ -814,7 +815,7 @@ def _run_search_grid(
                 include_takeoff=SAR_INCLUDE_TAKEOFF,
                 takeoff_altitude_m=SAR_TAKEOFF_ALT_M,
                 climb_speed_ms=SAR_CLIMB_SPEED_MS,
-                arrival_radius_m=SAR_ARRIVAL_RADIUS_M,
+                arrival_radius_m=SEARCH_ARRIVAL_RADIUS_M,
                 stop_event=_sar_stop_event,
                 telemetry_callback=_capture_sar_telemetry,
             )

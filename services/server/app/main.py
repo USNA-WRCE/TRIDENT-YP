@@ -1278,7 +1278,7 @@ def _execute_sar_command(
                 master, waypoints, include_takeoff=not surface_vehicle,
                 takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS,
                 force_arm=not surface_vehicle,
-                arrival_radius_m=10.0, stop_event=stop_event, telemetry_callback=telemetry_callback,
+                arrival_radius_m=5.0, stop_event=stop_event, telemetry_callback=telemetry_callback,
                 surface_vehicle=surface_vehicle, guided_takeoff=True,
             )
             print(f"[SITL][SAR] Bounded search {'COMPLETE' if ok else 'FAILED'}")
@@ -1299,7 +1299,7 @@ def _execute_sar_command(
             include_takeoff=True,
             takeoff_altitude_m=SAR_TAKEOFF_ALT_M,
             climb_speed_ms=SAR_CLIMB_SPEED_MS,
-            arrival_radius_m=10.0,
+            arrival_radius_m=5.0,
             stop_event=stop_event,
             telemetry_callback=telemetry_callback,
         )

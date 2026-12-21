@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -32,6 +36,26 @@ COMMAND = {
 
 
 class BoundedCommandTests(unittest.TestCase):
+    def test_search_radius_defaults_and_existing_override(self):
+        script = """
+import json
+from companion_vehicle_software.arducopter_piScripts import arducopter_bridge_wServer as copter
+from companion_vehicle_software.blueboat_piScripts import blueboat_bridge_wServer as boat
+from companion_vehicle_software.px4_piScripts import px4_bridge_wServer as px4
+print(json.dumps([(bridge.SEARCH_ARRIVAL_RADIUS_M, bridge.SAR_ARRIVAL_RADIUS_M) for bridge in (copter, boat, px4)]))
+"""
+        for search, sar, expected in ((None, None, [5.0, 10.0]), (None, "7", [7.0, 7.0]), ("4", "7", [4.0, 7.0])):
+            env = os.environ.copy()
+            env.pop("SEARCH_ARRIVAL_RADIUS_M", None)
+            env.pop("SAR_ARRIVAL_RADIUS_M", None)
+            if search is not None:
+                env["SEARCH_ARRIVAL_RADIUS_M"] = search
+            if sar is not None:
+                env["SAR_ARRIVAL_RADIUS_M"] = sar
+            with self.subTest(search=search, sar=sar):
+                result = subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True)
+                self.assertEqual(json.loads(result.stdout), [expected] * 3)
+
     def test_normalization_and_preview_match_generator_for_both_patterns(self):
         for pattern in ("lawnmower", "spiral"):
             command = normalize_api_command({**COMMAND, "search_pattern": pattern})
@@ -68,6 +92,7 @@ class BoundedCommandTests(unittest.TestCase):
         self.assertEqual(stream.call_args.args[1], bounded_search_waypoints(COMMAND, 0.0))
         self.assertFalse(stream.call_args.kwargs["include_takeoff"])
         self.assertTrue(stream.call_args.kwargs["guided_takeoff"])
+        self.assertEqual(stream.call_args.kwargs["arrival_radius_m"], 5.0)
 
     def test_pi_bridge_workers_stream_and_skip_stale_searches(self):
         for bridge in (copter, boat):
@@ -79,12 +104,14 @@ class BoundedCommandTests(unittest.TestCase):
                 self.assertEqual(stream.call_args.args[1], bounded_search_waypoints(COMMAND, 0.0))
                 self.assertTrue(stream.call_args.kwargs["guided_takeoff"])
                 self.assertFalse(stream.call_args.kwargs["include_takeoff"])
+                self.assertEqual(stream.call_args.kwargs["arrival_radius_m"], bridge.SEARCH_ARRIVAL_RADIUS_M)
                 self.assertNotEqual(bridge.behavior_tracker.get(), BEHAVIOR_SEARCH_GRID)
 
     def test_px4_offboard_receives_bounded_waypoints(self):
         with patch.object(px4, "VEHICLE_TYPE", "usv"), patch.object(px4, "_sar_generation", 5), patch.object(px4, "_stream_waypoints_offboard") as stream, patch.object(px4, "_loiter_if_completed"):
             px4._run_search_grid(Mock(), 0, 0, 0, 0, 45, 5, COMMAND)
         self.assertEqual(stream.call_args.args[1], bounded_search_waypoints(COMMAND, 0.0))
+        self.assertEqual(stream.call_args.args[2], px4.SEARCH_ARRIVAL_RADIUS_M)
 
     def test_bundle_includes_shared_search_modules(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -111,6 +138,7 @@ class BoundedAsyncTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(mavros.config, {"vehicle_type": "usv"}):
             await bridge.handle_search_grid(COMMAND)
         self.assertEqual(bridge.stream_waypoints.await_args.args[0], bounded_search_waypoints(COMMAND, 0.0))
+        self.assertEqual(bridge.stream_waypoints.await_args.kwargs["arrival_radius"], 5.0)
 
     async def test_plane_rejects_bounded_search_without_upload(self):
         with patch.object(plane, "_stop_ship_relative_mission"), patch.object(plane, "_spawn") as spawn, contextlib.redirect_stdout(io.StringIO()) as output:

@@ -684,7 +684,7 @@ class Bridge:
             except (TypeError, ValueError) as exc:
                 print(f"[SAR] Bounded search rejected: {exc}")
                 return
-            await self.stream_waypoints(waypoints, arrival_radius=10.0)
+            await self.stream_waypoints(waypoints, arrival_radius=5.0)
             return
         lat = float(command.get("lat", 0))
         lon = float(command.get("lon", 0))
@@ -693,7 +693,7 @@ class Bridge:
         altitude_m = float(command.get("altitude_m", 30))
 
         waypoints = behaviors_agnostic.calculate_search_grid_waypoints(lat, lon, grid_size_m, swath_m, altitude_m)
-        await self.stream_waypoints(waypoints, arrival_radius=10.0)
+        await self.stream_waypoints(waypoints, arrival_radius=5.0)
 
     async def handle_mob(self, command: dict[str, Any]) -> None:
         track_points = command.get("track_points", [])
