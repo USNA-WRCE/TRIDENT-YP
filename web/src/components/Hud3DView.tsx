@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Vehicle } from "../types";
 import { vehicleMarkerColor } from "../utils/vehicleStyle";
 import type { Hud3DSettings } from "./VehicleHud";
-import { SHIP_MODEL_SCALE, SHIP_MODEL_URL, UAV_MODEL_MINIMUM_PIXEL_SIZE, UAV_MODEL_SCALE, UAV_MODEL_URL, shipModelHeadingPitchRoll, shipModelOrigin, uavModelHeadingPitchRoll } from "./3d/shipModel";
+import { SHIP_MODEL_SCALE, SHIP_MODEL_URL, UAV_MODEL_SCALE, UAV_MODEL_URL, shipModelHeadingPitchRoll, shipModelOrigin, uavModelHeadingPitchRoll } from "./3d/shipModel";
 import { createPhotorealisticTileset, installCesium3DTileProxy, loadCesiumRuntime } from "./map/Photorealistic3DMap";
 import { hudCameraPose } from "./hudCamera";
 
@@ -116,7 +116,7 @@ export default function Hud3DView({ vehicle, shipVehicles, settings }: { vehicle
               orientation: new Cesium.CallbackProperty((_time: unknown, result: unknown) => Cesium.Quaternion.clone(state.orientation, result), false),
               model: isYp
                 ? { uri: SHIP_MODEL_URL, scale: SHIP_MODEL_SCALE }
-                : { uri: UAV_MODEL_URL, scale: UAV_MODEL_SCALE, minimumPixelSize: UAV_MODEL_MINIMUM_PIXEL_SIZE },
+                : { uri: UAV_MODEL_URL, scale: UAV_MODEL_SCALE },
               point: {
                 pixelSize: 8, color: Cesium.Color.fromCssColorString(vehicleMarkerColor(ship)),
                 outlineColor: Cesium.Color.WHITE, outlineWidth: 1.5, disableDepthTestDistance: Number.POSITIVE_INFINITY,

@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { UAV_MODEL_MINIMUM_PIXEL_SIZE, UAV_MODEL_SCALE } from "../src/components/3d/shipModel";
 
 test("3D overlays remain mounted and search grids follow vehicle height", async ({ page }) => {
   await page.goto("http://127.0.0.1:4174/");
@@ -132,8 +133,8 @@ test("3D overlays remain mounted and search grids follow vehicle height", async 
   await expect.poll(heights).toEqual([{ line: 45, vehicle: 45 }, { line: 34, vehicle: 34 }, { line: 42.1, vehicle: 42.1 }]);
   const uavModel = await page.evaluate(() => (window as any).overlayTestViewer.entities.getById("vehicle:uav")?.model);
   expect(uavModel?.uri).toContain("/logos/UAV.glb");
-  expect(uavModel?.scale).toBe(5);
-  expect(uavModel?.minimumPixelSize).toBe(48);
+  expect(uavModel?.scale).toBe(UAV_MODEL_SCALE);
+  expect(uavModel?.minimumPixelSize).toBe(UAV_MODEL_MINIMUM_PIXEL_SIZE);
   const missionHeights = () => page.evaluate(() => {
     const entities = (window as any).overlayTestViewer.entities;
     const lineHeights = (id: string) => entities.getById(id).polyline.positions.getValue().filter((_: number, index: number) => index % 3 === 2);

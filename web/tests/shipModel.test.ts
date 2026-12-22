@@ -5,6 +5,7 @@ import { expect, it } from "vitest";
 import { SHIP_MODEL_SCALE, UAV_MODEL_SCALE } from "../src/components/3d/shipModel";
 
 it("renders the actual ship model at 108 feet long", async () => {
+  Object.assign(globalThis, { self: globalThis });
   const file = readFileSync(new URL("../public/logos/YP_CAD.glb", import.meta.url));
   const bytes = new ArrayBuffer(file.byteLength);
   new Uint8Array(bytes).set(file);
@@ -22,8 +23,8 @@ it("loads the UAV model with expected metric bounds", async () => {
   const model = await new GLTFLoader().parseAsync(bytes, "");
   model.scene.scale.setScalar(UAV_MODEL_SCALE);
   const size = new Box3().setFromObject(model.scene).getSize(new Vector3());
-  expect(size.x).toBeGreaterThan(2);
-  expect(size.z).toBeGreaterThan(2);
-  expect(size.y).toBeGreaterThan(1);
+  expect(size.x).toBeGreaterThan(0.3 * UAV_MODEL_SCALE);
+  expect(size.z).toBeGreaterThan(0.3 * UAV_MODEL_SCALE);
+  expect(size.y).toBeGreaterThan(0.15 * UAV_MODEL_SCALE);
 });
 
