@@ -250,11 +250,12 @@ A `200` response means the command was queued to the vehicle: `{"ok": true, "del
 | `arm`, `disarm`, `takeoff` | `takeoff`: `altitude_m?` | `arm_disarm` |
 | `set_mode` | `mode` | `set_vehicle_mode` |
 | `cancel_sar`, `clear_sar_pattern` | none | `cancel_sar` |
-| `set_velocity` | `speed_ms`, `heading_deg`, `vertical_ms?` (up) | `send_waypoint` |
+| `set_velocity` | `speed_ms`, `heading_deg`, `vertical_ms?` (up), or `vn_ms`, `ve_ms`, `vd_ms?` (down), `heading_deg?` | `send_waypoint` |
+| `set_velocity_ned` | `vn_ms`, `ve_ms`, `vd_ms?` (down), `heading_deg?` | `send_waypoint` |
 | `set_heading` | `heading_deg` | `send_waypoint` |
 | `rc_override` | `channels: {"1": 1500, ...}` PWM, `0` releases a channel | `rc_override` |
 
-`set_velocity`, `set_heading`, and `rc_override` are streaming setpoints: the autopilot drops them after a few seconds, so resend them from a control loop. They are currently executed by the BlueBoat bridge and the server-side SITL bridge; other bridges ignore them until the same handlers (see `yp_common/direct_control.py`) are added.
+`set_velocity`, `set_velocity_ned`, `set_heading`, and `rc_override` are streaming setpoints: the autopilot drops them after a few seconds, so resend them from a control loop. They are executed by the ArduCopter, PX4, BlueBoat, and server-side SITL bridges (see `yp_common/direct_control.py`).
 
 **3. Read state.** `GET /api/fleet/state` and `GET /api/vehicles/{id}/state` (permission `read_telemetry`) return position, heading, estimated velocity (north/east/speed/course, derived by the server from successive fixes), mode, armed state, behavior, battery, GPS fix, and, for one vehicle, its active map overlays. For control loops, connect to the `/ws/api` WebSocket (same bearer header): you get a `snapshot`, then a `state` message on every vehicle update and every `command_ack`; send `{"op": "subscribe", "vehicle_ids": [...]}` to filter. Orientation is limited to heading; bridges do not report roll or pitch.
 

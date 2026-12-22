@@ -31,6 +31,7 @@ yp.ship_relative_mission('apache-1', 'yp-1', [0, 20], [30, 30], 15, 'loops', 2);
 yp.search_grid('apache-1', 38.98, -76.48, 'grid_size_m', 200);
 yp.set_mode('blueboat-1', 'GUIDED');
 yp.set_velocity('blueboat-1', 2.0, 270);
+yp.set_velocity_ned('arducopter-uav', 3.0, 0.0, 0.0, 90);
 yp.set_heading('blueboat-1', 90);
 yp.rc_override('blueboat-1', containers.Map({1, 3}, {1500, 1650})); % needs the rc_override permission
 yp.release_rc('blueboat-1');

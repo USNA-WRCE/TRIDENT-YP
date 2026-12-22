@@ -74,6 +74,9 @@ export interface Command {
   grid_size_m?: number;
   swath_m?: number;
   altitude_m?: number;
+  search_bounds?: { south: number; west: number; north: number; east: number };
+  search_pattern?: "spiral" | "lawnmower";
+  bearing_deg?: number;
   ship_vehicle_id?: string;
   local_waypoints?: RelativeWaypoint[];
   arrival_radius_m?: number;

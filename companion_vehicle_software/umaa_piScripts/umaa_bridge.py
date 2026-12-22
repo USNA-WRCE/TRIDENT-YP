@@ -11,6 +11,7 @@ from typing import Any
 
 import websockets
 
+from yp_common.search_commands import is_bounded_search
 from yp_common.telemetry import (
     BEHAVIOR_IDLE,
     BEHAVIOR_LANDING,
@@ -308,6 +309,8 @@ class LoopbackUmaaAdapter(UmaaAdapter):
 
     async def send_command(self, command: dict[str, Any], source: str | None = None) -> None:
         cmd_type = str(command.get("type") or "")
+        if cmd_type == "search_grid" and is_bounded_search(command):
+            raise ValueError("Bounded search is not supported by the UMAA loopback adapter")
         requested_behavior = behavior_for_command(cmd_type, source)
         if requested_behavior:
             self._behavior = requested_behavior

@@ -10,6 +10,8 @@ from pymavlink import mavutil
 import websockets
 
 import sar_missions
+from yp_common import direct_control
+from yp_common.search_commands import bounded_search_waypoints, is_bounded_search
 from yp_common.landing import LandStepController
 from yp_common.geometry import (
     bearing_degrees as _bearing_degrees,
@@ -50,10 +52,12 @@ SAR_INCLUDE_TAKEOFF = os.getenv("SAR_INCLUDE_TAKEOFF", "true").lower() != "false
 SAR_STREAMING_MODE = os.getenv("SAR_STREAMING_MODE", "true").lower() != "false"
 # Arrival radius used by the streaming carrot-chase loop (metres)
 SAR_ARRIVAL_RADIUS_M = float(os.getenv("SAR_ARRIVAL_RADIUS_M", "10.0"))
+SEARCH_ARRIVAL_RADIUS_M = float(os.getenv("SEARCH_ARRIVAL_RADIUS_M", os.getenv("SAR_ARRIVAL_RADIUS_M", "5.0")))
 
 # Held by SAR mission threads so the telemetry loop skips MAVLink reads during
 # blocking mission upload / arm / start sequences.
 _sar_mission_lock = threading.Lock()
+_sar_generation = 0
 # Set this event to cancel an in-progress streaming SAR mission.
 _sar_stop_event = threading.Event()
 _sar_telemetry_lock = threading.Lock()
@@ -473,6 +477,7 @@ def _is_autopilot_heartbeat(msg) -> bool:
 
 
 async def telemetry_loop() -> None:
+    global _sar_generation
     global _landed_state, _current_mode, _armed_state
     print("\n==============================", flush=True)
     print(" ARDUCOPTER MAVLINK BRIDGE ", flush=True)
@@ -550,6 +555,8 @@ async def telemetry_loop() -> None:
                                 _stop_ship_relative_mission()
 
                             if cmd_type != "rtcm_data":
+                                _sar_generation += 1
+                                _sar_stop_event.set()
                                 behavior_tracker.set(behavior_for_command(cmd_type, server_msg.get("source")))
 
                             if cmd_type == "rtb_follow":
@@ -582,6 +589,9 @@ async def telemetry_loop() -> None:
                                     print("[ERROR] Missing coordinates in waypoint command payload.")
 
                             elif cmd_type == "search_grid": # launch a search grid mission centered at the specified lat/lon with the given grid size and spacing parameters
+                                if is_bounded_search(command_data):
+                                    threading.Thread(target=_run_bounded_search, args=(master, command_data, _sar_generation), daemon=True).start()
+                                    continue
                                 lat = command_data.get("lat")
                                 lon = command_data.get("lon")
                                 grid_size_m = float(command_data.get("grid_size_m", 200))
@@ -665,6 +675,12 @@ async def telemetry_loop() -> None:
                                     print(f"[INFO] Set vehicle mode to {mode}")
                                 else:
                                     print("[ERROR] set_mode command missing mode field.")
+                            elif cmd_type == "set_velocity":
+                                direct_control.send_velocity(master, mavutil, command_data)
+                            elif cmd_type == "set_heading":
+                                direct_control.send_heading(master, mavutil, command_data)
+                            elif cmd_type == "rc_override":
+                                direct_control.send_rc_override(master, command_data)
                             
 
 
@@ -764,6 +780,27 @@ async def telemetry_loop() -> None:
 # SAR mission thread targets
 # ---------------------------------------------------------------------------
 
+def _run_bounded_search(master, command: dict, generation: int) -> None:
+    with _sar_mission_lock:
+        if generation != _sar_generation or behavior_tracker.get() != BEHAVIOR_SEARCH_GRID:
+            return
+        _sar_stop_event.clear()
+        try:
+            surface = VEHICLE_TYPE in ("usv", "ugv")
+            waypoints = bounded_search_waypoints(command, 0.0 if surface else None)
+            sar_missions.stream_waypoints_guided(
+                master, waypoints, include_takeoff=SAR_INCLUDE_TAKEOFF and not surface,
+                takeoff_altitude_m=SAR_TAKEOFF_ALT_M, climb_speed_ms=SAR_CLIMB_SPEED_MS,
+                force_arm=SAR_INCLUDE_TAKEOFF and not surface,
+                arrival_radius_m=SEARCH_ARRIVAL_RADIUS_M, stop_event=_sar_stop_event,
+                telemetry_callback=_capture_sar_telemetry, surface_vehicle=surface, guided_takeoff=True,
+            )
+        except Exception as exc:
+            print(f"[SAR] Bounded search rejected or failed: {exc}")
+        finally:
+            if generation == _sar_generation and not _sar_stop_event.is_set():
+                behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
+
 def _run_search_grid(
     master,
     lat: float, lon: float,
@@ -785,7 +822,7 @@ def _run_search_grid(
                 include_takeoff=SAR_INCLUDE_TAKEOFF,
                 takeoff_altitude_m=SAR_TAKEOFF_ALT_M,
                 climb_speed_ms=SAR_CLIMB_SPEED_MS,
-                arrival_radius_m=SAR_ARRIVAL_RADIUS_M,
+                arrival_radius_m=SEARCH_ARRIVAL_RADIUS_M,
                 stop_event=_sar_stop_event,
                 telemetry_callback=_capture_sar_telemetry,
             )
@@ -794,7 +831,8 @@ def _run_search_grid(
             print(f"[SAR] Search grid error: {exc}")
             traceback.print_exc()
         finally:
-            behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
+            if not _sar_stop_event.is_set():
+                behavior_tracker.finish(BEHAVIOR_SEARCH_GRID)
 
 
 def _run_mob_search(
@@ -834,7 +872,8 @@ def _run_mob_search(
             print(f"[SAR] MOB search error: {exc}")
             traceback.print_exc()
         finally:
-            behavior_tracker.finish(BEHAVIOR_MOB_SEARCH)
+            if not _sar_stop_event.is_set():
+                behavior_tracker.finish(BEHAVIOR_MOB_SEARCH)
 
 
 def _run_takeoff(master, altitude_m: float) -> None:

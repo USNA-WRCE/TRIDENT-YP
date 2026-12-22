@@ -323,6 +323,22 @@ class TridentClient:
             "type": "set_velocity", "speed_ms": speed_ms, "heading_deg": heading_deg, "vertical_ms": vertical_ms,
         })
 
+    def set_velocity_ned(self, vehicle_id: str, vn_ms: float, ve_ms: float, vd_ms: float = 0.0,
+                         heading_deg: Optional[float] = None) -> CommandAck:
+        """Command a velocity in the local NED frame (m/s) and an independent true-north yaw heading.
+
+        ``vn_ms`` is positive North, ``ve_ms`` positive East, and ``vd_ms`` positive Down. If ``heading_deg``
+        is omitted, the server defaults yaw to the horizontal velocity direction (or 0° when stationary).
+        Vehicles must be in a guided/offboard mode and the autopilot drops the setpoint after a few seconds,
+        so call this repeatedly (a few Hz) from a control loop.
+        """
+        cmd: dict[str, Any] = {
+            "type": "set_velocity_ned", "vn_ms": vn_ms, "ve_ms": ve_ms, "vd_ms": vd_ms,
+        }
+        if heading_deg is not None:
+            cmd["heading_deg"] = heading_deg
+        return self.send_command(vehicle_id, cmd)
+
     def set_heading(self, vehicle_id: str, heading_deg: float) -> CommandAck:
         """Point the vehicle at a true-north heading."""
         return self.send_command(vehicle_id, {"type": "set_heading", "heading_deg": heading_deg})

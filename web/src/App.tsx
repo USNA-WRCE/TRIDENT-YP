@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { usePersistentState } from "./hooks/usePersistentState";
-import { MapContainer, Polyline, TileLayer, useMap, useMapEvents } from "react-leaflet";
+import { MapContainer, Polyline, Rectangle, TileLayer, useMap, useMapEvents } from "react-leaflet";
 
 import { connectSITL, deleteInfluxData, disconnectSITL, exportFlightLog, fetchSettings, fetchRtcmStatus, getCurrentUser, listAxisCameras, listSITLBridges, sendCommand, setYpRole, triggerMOB, updateSettings, logout as logoutUser, fetchDeconflictionSettings, updateDeconflictionSettings } from "./api";
 import type { AxisCamera, CameraDetectionUpdate, CurrentUser, SITLBridge, RtcmStatus } from "./api";
@@ -32,6 +32,7 @@ import type { Command, MissionPlanPoint, Position, RelativeWaypoint, Vehicle, Ve
 import Login from "./Login";
 const UserManagement = lazy(() => import("./UserManagement"));
 import { destinationPoint, localToGlobalWaypoint } from "./utils/geo";
+import { searchAreaWaypoints, type SearchBounds, type SearchPattern } from "./utils/searchArea";
 import { useTelemetrySocket } from "./hooks/useTelemetrySocket";
 import { useSpokenFeedback } from "./hooks/useSpokenFeedback";
 import { MessageDrawer, type StreamMessage } from "./components/MessageDrawer";
@@ -189,6 +190,11 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [landOnBoatTouchdownDwellS, setLandOnBoatTouchdownDwellS] = useState(1.5);
   const [settingsLoaded, setSettingsLoaded] = useState(DEMO_MODE);
   const [mapActionMenu, setMapActionMenu] = useState<MapActionMenuState | null>(null);
+  const [drawingSearch, setDrawingSearch] = useState(false);
+  const [searchBounds, setSearchBounds] = useState<SearchBounds | null>(null);
+  const [searchPattern, setSearchPattern] = useState<SearchPattern>("lawnmower");
+  const [searchBearing, setSearchBearing] = useState(0);
+  const [searchSwath, setSearchSwath] = useState(20);
   const [voiceSelectedLocation, setVoiceSelectedLocation] = useState<{ latitude: number; longitude: number } | null>(null);
   const [voiceConfirmationMode, setVoiceConfirmationMode] = useState<"risky" | "all" | "none">("risky");
   const [streamVehicleId, setStreamVehicleId] = useState<string | null>(null);
@@ -763,9 +769,10 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
     }));
   };
 
-  const sendSearchGrid = (vehicleId: string, lat: number, lon: number, gridSizeM: number, swathM: number, altM: number) => {
-    command(vehicleId, { type: "search_grid", lat, lon, grid_size_m: gridSizeM, swath_m: swathM, altitude_m: altM });
-    setMapActionMenu(null);
+  const sendSearchGrid = (vehicleId: string, bounds: SearchBounds, pattern: "spiral" | "lawnmower", bearing: number, swathM: number, altM: number) => {
+    if (command(vehicleId, { type: "search_grid", lat: (bounds.south + bounds.north) / 2, lon: (bounds.west + bounds.east) / 2, grid_size_m: 200, swath_m: swathM, altitude_m: altM, search_bounds: bounds, search_pattern: pattern, bearing_deg: bearing })) {
+      setSearchBounds(null);
+    }
   };
 
   const handleMobConfirm = async () => {
@@ -981,11 +988,15 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             <MapZoomTracker onZoom={setMapZoom} />
             <MapCommander
               onMapAction={(lat, lon, point) => {
-                setMapActionMenu({ lat, lon, x: point.x, y: point.y });
+                if (drawingSearch) return;
+              setMapActionMenu({ lat, lon, x: point.x, y: point.y });
                 setVoiceSelectedLocation({ latitude: lat, longitude: lon });
               }}
             />
-            <MapPanTracker onManualPan={() => setFollowYp(false)} onPan={setMapCenter} viewportRef={mapViewportRef} />
+            <SearchAreaDrawing enabled={drawingSearch} onComplete={(bounds) => { setSearchBounds(bounds); setDrawingSearch(false); }} />
+          {searchBounds && <Rectangle bounds={[[searchBounds.south, searchBounds.west], [searchBounds.north, searchBounds.east]]} pathOptions={{ color: "#0284c7", weight: 2, fillOpacity: 0.1, interactive: false }} />}
+          {searchBounds && <Polyline positions={searchAreaWaypoints(searchBounds, searchSwath, searchPattern, searchBearing)} pathOptions={{ color: "#f97316", weight: 2, interactive: false }} />}
+          <MapPanTracker onManualPan={() => setFollowYp(false)} onPan={setMapCenter} viewportRef={mapViewportRef} />
             <FollowYpCenter yp={yp} enabled={followYp} onCenterChange={setMapCenter} />
             <FitAllControl vehicles={vehicleList} />
             {showYpRangeRings && <YpRangeRings yp={yp} />}
@@ -1109,11 +1120,12 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             setPreferredWaypointVehicleId(null);
             setMapActionMenu(null);
           }}
-          onSearchGrid={(vehicleId, gridSizeM, swathM, altM) =>
-            sendSearchGrid(vehicleId, mapActionMenu.lat, mapActionMenu.lon, gridSizeM, swathM, altM)
-          }
+          onSearchGrid={() => { setMapActionMenu(null); setSearchBounds(null); setDrawingSearch(true); setFollowYp(false); }}
         />
       )}
+
+      {activeTab === "map" && drawingSearch && <div className="search-drawing-banner">Drag to select a search area <button onClick={() => setDrawingSearch(false)}>Cancel</button></div>}
+      {activeTab === "map" && searchBounds && <SearchAreaPanel bounds={searchBounds} pattern={searchPattern} setPattern={setSearchPattern} bearing={searchBearing} setBearing={setSearchBearing} swath={searchSwath} setSwath={setSearchSwath} vehicles={VIEW_MODE ? vehicleList.filter((vehicle) => isSimVehicle(vehicle.vehicle_id)) : vehicleList} onLaunch={sendSearchGrid} onCancel={() => setSearchBounds(null)} onRedraw={() => { setSearchBounds(null); setDrawingSearch(true); setFollowYp(false); }} />}
 
       {activeTab !== "planner" && activeTab !== "history" && (
         <MapMenu
@@ -2303,19 +2315,6 @@ function MapMenu({
   );
 }
 
-function gridSliderToMeters(v: number): number {
-  // Maps slider 0-100 to 5-500 m on a log scale for finer control near 5 m
-  const min = Math.log(5);
-  const max = Math.log(500);
-  return Math.round(Math.exp(min + (v / 100) * (max - min)));
-}
-
-function gridMetersToSlider(m: number): number {
-  const min = Math.log(5);
-  const max = Math.log(500);
-  return Math.round(((Math.log(m) - min) / (max - min)) * 100);
-}
-
 function MapActionMenu({
   menu,
   vehicles,
@@ -2329,15 +2328,10 @@ function MapActionMenu({
   preferredVehicleId: string | null;
   onSend: (vehicleId: string) => void;
   onSendAll: () => void;
-  onSearchGrid: (vehicleId: string, gridSizeM: number, swathM: number, altM: number) => void;
+  onSearchGrid: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [showVehicles, setShowVehicles] = useState(false);
-  const [showSearchGrid, setShowSearchGrid] = useState(false);
-  const [gridSlider, setGridSlider] = useState(() => gridMetersToSlider(200));
-  const gridSizeM = gridSliderToMeters(gridSlider);
-  const [swathM, setSwathM] = useState(20);
-  const [altM, setAltM] = useState(30);
   const [position, setPosition] = useState<{ left: number; top: number }>({ left: menu.x + 8, top: menu.y + 8 });
   const commandableVehicles = vehicles.filter((vehicle) => vehicle.vehicle_type !== "yp");
   const preferredVehicle = commandableVehicles.find((vehicle) => vehicle.vehicle_id === preferredVehicleId);
@@ -2366,7 +2360,7 @@ function MapActionMenu({
     clampToViewport();
     window.addEventListener("resize", clampToViewport);
     return () => window.removeEventListener("resize", clampToViewport);
-  }, [menu.x, menu.y, showVehicles, showSearchGrid, gridSlider, swathM, altM, commandableVehicles.length, preferredVehicleId]);
+  }, [menu.x, menu.y, showVehicles, commandableVehicles.length, preferredVehicleId]);
 
   return (
     <div ref={menuRef} className="map-action-menu" style={{ left: position.left, top: position.top }} onClick={(event) => event.stopPropagation()}>
@@ -2400,59 +2394,84 @@ function MapActionMenu({
 
       {/* Search Grid section */}
       <div className="map-action-section">
-        <button onClick={() => setShowSearchGrid((v) => !v)}>
+        <button onClick={onSearchGrid}>
           <Grid3X3 size={15} />
-          Search Grid Here
+          Search Grid
         </button>
-        {showSearchGrid && commandableVehicles.length > 0 && (
-          <div className="search-grid-form">
-            <label>
-              Grid size
-              <span>{gridSizeM} m</span>
-            </label>
-            <input
-              type="range" min={0} max={100} step={1}
-              value={gridSlider}
-              onChange={(e) => setGridSlider(Number(e.target.value))}
-            />
-            <label>
-              Swath width
-              <span>{swathM} m</span>
-            </label>
-            <input
-              type="range" min={5} max={50} step={5}
-              value={swathM}
-              onChange={(e) => setSwathM(Number(e.target.value))}
-            />
-            <label>
-              Altitude
-              <span>{altM} m</span>
-            </label>
-            <input
-              type="range" min={10} max={100} step={5}
-              value={altM}
-              onChange={(e) => setAltM(Number(e.target.value))}
-            />
-            {commandableVehicles.map((vehicle) => (
-              <button
-                key={vehicle.vehicle_id}
-                className="search-grid-launch-btn"
-                onClick={() => onSearchGrid(vehicle.vehicle_id, gridSizeM, swathM, altM)}
-              >
-                <span className={`vehicle-dot ${vehicle.vehicle_type}`} style={{ backgroundColor: vehicleMarkerColor(vehicle) }} />
-                Launch on {vehicle.vehicle_id}
-              </button>
-            ))}
-          </div>
-        )}
-        {showSearchGrid && commandableVehicles.length === 0 && (
-          <div className="search-grid-form">
-            <span style={{ color: "#94a3b8", fontSize: 12 }}>No commandable vehicles connected</span>
-          </div>
-        )}
       </div>
     </div>
   );
+}
+
+function SearchAreaDrawing({ enabled, onComplete }: { enabled: boolean; onComplete: (bounds: SearchBounds) => void }) {
+  const map = useMap();
+  const callbackRef = useRef(onComplete);
+  callbackRef.current = onComplete;
+  const [draft, setDraft] = useState<SearchBounds | null>(null);
+  useEffect(() => {
+    if (!enabled) { setDraft(null); return; }
+    const container = map.getContainer();
+    const wasDragging = map.dragging.enabled();
+    map.dragging.disable();
+    container.classList.add("search-drawing");
+    let start: L.LatLng | null = null;
+    const coordinates = (event: PointerEvent) => map.mouseEventToLatLng(event);
+    const boundsFor = (first: L.LatLng, last: L.LatLng): SearchBounds => ({ south: Math.min(first.lat, last.lat), north: Math.max(first.lat, last.lat), west: Math.min(first.lng, last.lng), east: Math.max(first.lng, last.lng) });
+    const down = (event: PointerEvent) => {
+      if (event.button !== 0 || (event.target as HTMLElement).closest(".leaflet-control")) return;
+      event.preventDefault();
+      start = coordinates(event);
+      container.setPointerCapture(event.pointerId);
+    };
+    const move = (event: PointerEvent) => { if (start) setDraft(boundsFor(start, coordinates(event))); };
+    const up = (event: PointerEvent) => {
+      if (!start) return;
+      const bounds = boundsFor(start, coordinates(event));
+      start = null;
+      setDraft(null);
+      if (bounds.north - bounds.south > 0.000001 && bounds.east - bounds.west > 0.000001 && bounds.south > -89 && bounds.north < 89 && bounds.west >= -180 && bounds.east <= 180) callbackRef.current(bounds);
+    };
+    const cancel = () => { start = null; setDraft(null); };
+    container.addEventListener("pointerdown", down);
+    container.addEventListener("pointermove", move);
+    container.addEventListener("pointerup", up);
+    container.addEventListener("pointercancel", cancel);
+    return () => {
+      container.removeEventListener("pointerdown", down);
+      container.removeEventListener("pointermove", move);
+      container.removeEventListener("pointerup", up);
+      container.removeEventListener("pointercancel", cancel);
+      container.classList.remove("search-drawing");
+      if (wasDragging) map.dragging.enable();
+    };
+  }, [enabled, map]);
+  return draft ? <Rectangle bounds={[[draft.south, draft.west], [draft.north, draft.east]]} pathOptions={{ color: "#0284c7", weight: 2, fillOpacity: 0.1, interactive: false }} /> : null;
+}
+
+function SearchAreaPanel({ bounds, pattern, setPattern, bearing, setBearing, swath, setSwath, vehicles, onLaunch, onCancel, onRedraw }: { bounds: SearchBounds; pattern: SearchPattern; setPattern: (value: SearchPattern) => void; bearing: number; setBearing: (value: number) => void; swath: number; setSwath: (value: number) => void; vehicles: Vehicle[]; onLaunch: (vehicleId: string, bounds: SearchBounds, pattern: SearchPattern, bearing: number, swath: number, altitude: number) => void; onCancel: () => void; onRedraw: () => void }) {
+  const [altitude, setAltitude] = useState(30);
+  const availableVehicles = vehicles.filter((vehicle) => vehicle.vehicle_type !== "yp");
+  const height = (bounds.north - bounds.south) * 111319.49;
+  const width = (bounds.east - bounds.west) * 111319.49 * Math.cos((bounds.north + bounds.south) * Math.PI / 360);
+  const tooLarge = searchAreaWaypoints(bounds, swath, pattern, bearing).length === 0;
+  return <section className="search-area-panel" aria-label="Search grid settings" onClick={(event) => event.stopPropagation()}>
+    <div className="search-area-heading"><strong>Search Grid</strong><button onClick={onCancel} aria-label="Close search grid" title="Close">×</button></div>
+    <div className="search-area-size">{Math.round(width)} × {Math.round(height)} m</div>
+    <div className="search-grid-form">
+      <div className="search-patterns" role="group" aria-label="Search pattern">
+        <button type="button" aria-pressed={pattern === "lawnmower"} onClick={() => setPattern("lawnmower")}>Lawnmower</button>
+        <button type="button" aria-pressed={pattern === "spiral"} onClick={() => setPattern("spiral")}>Spiral</button>
+      </div>
+      {pattern === "lawnmower" && <><label htmlFor="search-bearing">Sweep bearing <span>{bearing}° from north</span></label><input id="search-bearing" type="range" min={0} max={179} step={1} value={bearing} onChange={(event) => setBearing(Number(event.target.value))} /></>}
+      <label htmlFor="search-swath">Swath width <span>{swath} m</span></label><input id="search-swath" type="range" min={5} max={100} step={5} value={swath} onChange={(event) => setSwath(Number(event.target.value))} />
+      <label htmlFor="search-altitude">Altitude <span>{altitude} m</span></label><input id="search-altitude" type="range" min={10} max={100} step={5} value={altitude} onChange={(event) => setAltitude(Number(event.target.value))} />
+      <span className="search-support-note">Requires a bridge with bounded-search support. Delivery does not confirm execution.</span>
+      {tooLarge && <span role="alert">Area is too large for this swath width.</span>}
+      {availableVehicles.length === 0 && <span>No commandable vehicles connected</span>}
+      {availableVehicles.map((vehicle) => <button key={vehicle.vehicle_id} className="search-grid-launch-btn" disabled={tooLarge} onClick={() => onLaunch(vehicle.vehicle_id, bounds, pattern, bearing, swath, altitude)}><span className={`vehicle-dot ${vehicle.vehicle_type}`} style={{ backgroundColor: vehicleMarkerColor(vehicle) }} />Launch on {vehicle.vehicle_id}</button>)}
+      <button className="search-redraw" onClick={onRedraw}>Redraw area</button>
+    </div>
+  </section>;
 }
 
 function MapCommander({

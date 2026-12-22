@@ -16,6 +16,8 @@ BRIDGES = {
     "arducopter": "arducopter_piScripts",
     "arduplane": "arduplane_piScripts",
     "blueboat": "blueboat_piScripts",
+    "px4": "px4_piScripts",
+    "mavros": "MAVROS_bridge",
     "umaa": "umaa_piScripts",
 }
 

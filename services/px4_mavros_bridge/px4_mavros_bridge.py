@@ -11,6 +11,7 @@ from typing import Any
 import websockets
 
 from yp_common.geometry import distance_m
+from yp_common.search_commands import is_bounded_search
 from yp_common.telemetry import (
     BEHAVIOR_ABSOLUTE_MISSION,
     BEHAVIOR_IDLE,
@@ -45,6 +46,11 @@ SUBSCRIPTIONS: list[tuple[str, str]] = [
 
 SETPOINT_TOPIC = "/mavros/setpoint_raw/global"
 SETPOINT_TYPE = "mavros_msgs/GlobalPositionTarget"
+LOCAL_SETPOINT_TOPIC = "/mavros/setpoint_raw/local"
+LOCAL_SETPOINT_TYPE = "mavros_msgs/PositionTarget"
+LOCAL_FRAME_NED = 1
+VELOCITY_AND_YAW_MASK = 0b100111000111
+YAW_ONLY_MASK = 0b100111111111
 
 
 class Bridge:
@@ -84,6 +90,7 @@ class Bridge:
 
     async def setup_rosbridge(self) -> None:
         await self.ros_send({"op": "advertise", "topic": SETPOINT_TOPIC, "type": SETPOINT_TYPE})
+        await self.ros_send({"op": "advertise", "topic": LOCAL_SETPOINT_TOPIC, "type": LOCAL_SETPOINT_TYPE})
         for topic, msg_type in SUBSCRIPTIONS:
             await self.ros_send(
                 {
@@ -194,6 +201,9 @@ class Bridge:
             command = payload.get("command")
             if not isinstance(command, dict):
                 continue
+            if command.get("type") == "search_grid" and is_bounded_search(command):
+                print("[SAR] Bounded search rejected: PX4 MAVROS bridge does not support sequential search streaming.")
+                continue
             if payload.get("op") == "command" and command.get("type") != "rtcm_data":
                 self.behavior_tracker.set(behavior_for_command(command.get("type"), payload.get("source")))
             if command.get("type") == "waypoint":
@@ -221,6 +231,24 @@ class Bridge:
                     "mavros_msgs/CommandTOL",
                     {"min_pitch": 0.0, "yaw": 0.0, "latitude": 0.0, "longitude": 0.0, "altitude": altitude_m},
                 )
+            elif command.get("type") == "set_velocity":
+                self.active_waypoint = None
+                self.active_velocity = None
+                await self.ros_send({
+                    "op": "publish",
+                    "topic": LOCAL_SETPOINT_TOPIC,
+                    "type": LOCAL_SETPOINT_TYPE,
+                    "msg": local_velocity_target(command),
+                })
+            elif command.get("type") == "set_heading":
+                self.active_waypoint = None
+                self.active_velocity = None
+                await self.ros_send({
+                    "op": "publish",
+                    "topic": LOCAL_SETPOINT_TOPIC,
+                    "type": LOCAL_SETPOINT_TYPE,
+                    "msg": local_heading_target(command),
+                })
 
     async def handle_waypoint(self, command: dict[str, Any]) -> None:
         target = command.get("target") or {}
@@ -333,7 +361,9 @@ class Bridge:
         # Convert ArduPilot-style mode names to PX4 custom_mode format
         # For most modes, wrap with AUTO prefix
         mode_str = str(mode).upper()
-        if mode_str in ["RTL", "LAND", "LOITER"]:
+        if mode_str == "GUIDED":
+            custom_mode = "OFFBOARD"
+        elif mode_str in ["RTL", "LAND", "LOITER"]:
             custom_mode = f"AUTO.{mode_str}"
         elif mode_str in ["OFFBOARD", "STABILIZED", "ALTITUDE_CONTROL", "POSITION_CONTROL"]:
             custom_mode = mode_str
@@ -402,6 +432,37 @@ def global_position_target(target: dict[str, float], yaw_deg: float | None, velo
         "velocity": velocity or {"x": 0.0, "y": 0.0, "z": 0.0},
         "acceleration_or_force": {"x": 0.0, "y": 0.0, "z": 0.0},
         "yaw": yaw,
+        "yaw_rate": 0.0,
+    }
+
+
+def local_velocity_target(command: dict[str, Any]) -> dict[str, Any]:
+    vn = float(command.get("velocity_north_ms", 0.0))
+    ve = float(command.get("velocity_east_ms", 0.0))
+    vd = float(command.get("velocity_down_ms", 0.0))
+    yaw_enu_rad = math.radians((90.0 - float(command.get("heading_deg", 0.0))) % 360.0)
+    return {
+        "header": ros_header("map"),
+        "coordinate_frame": LOCAL_FRAME_NED,
+        "type_mask": VELOCITY_AND_YAW_MASK,
+        "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "velocity": {"x": ve, "y": vn, "z": -vd},
+        "acceleration_or_force": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "yaw": yaw_enu_rad,
+        "yaw_rate": 0.0,
+    }
+
+
+def local_heading_target(command: dict[str, Any]) -> dict[str, Any]:
+    yaw_enu_rad = math.radians((90.0 - float(command.get("heading_deg", 0.0))) % 360.0)
+    return {
+        "header": ros_header("map"),
+        "coordinate_frame": LOCAL_FRAME_NED,
+        "type_mask": YAW_ONLY_MASK,
+        "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "acceleration_or_force": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "yaw": yaw_enu_rad,
         "yaw_rate": 0.0,
     }
 

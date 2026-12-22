@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from typing import Any, Optional
 
+from yp_common.search_area import calculate_search_area_waypoints
+
 MAX_MISSION_WAYPOINTS = 500
 MAX_SPEED_MS = 50.0
 
@@ -13,6 +15,7 @@ COMMAND_PERMISSIONS: dict[str, str] = {
     "waypoint": "send_waypoint",
     "trajectory": "send_waypoint",
     "set_velocity": "send_waypoint",
+    "set_velocity_ned": "send_waypoint",
     "set_heading": "send_waypoint",
     "rtb": "send_rtb",
     "land_on_boat": "send_rtb",
@@ -197,7 +200,7 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
 
     if cmd_type == "search_grid":
         lat, lon = _lat_lon(raw.get("lat"), raw.get("lon"), "")
-        return {
+        command = {
             "type": cmd_type,
             "lat": lat,
             "lon": lon,
@@ -205,6 +208,19 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
             "swath_m": _number(raw.get("swath_m", 20.0), "swath_m", minimum=1.0, maximum=1000.0),
             "altitude_m": _number(raw.get("altitude_m", 30.0), "altitude_m", minimum=0.0, maximum=20000.0),
         }
+        if "search_bounds" in raw or "search_pattern" in raw or "bearing_deg" in raw:
+            bounds = raw.get("search_bounds")
+            if not isinstance(bounds, dict):
+                raise CommandValidationError("search_bounds must be an object")
+            bounds = {key: _number(bounds.get(key), f"search_bounds.{key}") for key in ("south", "west", "north", "east")}
+            pattern = raw.get("search_pattern")
+            bearing = _number(raw.get("bearing_deg", 0.0), "bearing_deg")
+            try:
+                calculate_search_area_waypoints(**bounds, swath_m=command["swath_m"], altitude_m=command["altitude_m"], pattern=pattern, bearing_deg=bearing)
+            except ValueError as exc:
+                raise CommandValidationError(str(exc)) from exc
+            command.update(search_bounds=bounds, search_pattern=pattern, bearing_deg=bearing)
+        return command
 
     if cmd_type == "takeoff":
         return {"type": cmd_type, "altitude_m": _number(raw.get("altitude_m", 15.0), "altitude_m", minimum=1.0, maximum=20000.0)}
@@ -215,12 +231,39 @@ def normalize_api_command(raw: Any, *, default_altitude: Optional[float] = None)
             raise CommandValidationError("mode must be a non-empty string of at most 32 characters")
         return {"type": cmd_type, "mode": mode.strip()}
 
-    if cmd_type == "set_velocity":
+    if cmd_type in ("set_velocity", "set_velocity_ned"):
+        has_ned = any(
+            key in raw for key in ("vn_ms", "ve_ms", "vd_ms", "velocity_north_ms", "velocity_east_ms", "velocity_down_ms")
+        )
+        if cmd_type == "set_velocity_ned" or has_ned:
+            vn_raw = raw.get("vn_ms") if "vn_ms" in raw else raw.get("velocity_north_ms")
+            ve_raw = raw.get("ve_ms") if "ve_ms" in raw else raw.get("velocity_east_ms")
+            vd_raw = raw.get("vd_ms") if "vd_ms" in raw else raw.get("velocity_down_ms", 0.0)
+            vn = _number(vn_raw, "vn_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
+            ve = _number(ve_raw, "ve_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
+            vd = _number(vd_raw, "vd_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
+            speed = math.hypot(vn, ve)
+            if speed > MAX_SPEED_MS:
+                raise CommandValidationError(f"horizontal speed must be <= {MAX_SPEED_MS:g}")
+            heading_raw = raw.get("heading_deg")
+            if heading_raw is None:
+                heading = math.degrees(math.atan2(ve, vn)) % 360.0 if speed > 0.0 else 0.0
+            else:
+                heading = _number(heading_raw, "heading_deg") % 360.0
+            return {
+                "type": "set_velocity",
+                "speed_ms": speed,
+                "heading_deg": heading,
+                "vertical_ms": -vd,
+                "velocity_north_ms": vn,
+                "velocity_east_ms": ve,
+                "velocity_down_ms": vd,
+            }
         speed = _number(raw.get("speed_ms"), "speed_ms", minimum=0.0, maximum=MAX_SPEED_MS)
         heading = _number(raw.get("heading_deg"), "heading_deg") % 360.0
         vertical = _number(raw.get("vertical_ms", 0.0), "vertical_ms", minimum=-MAX_SPEED_MS, maximum=MAX_SPEED_MS)
         return {
-            "type": cmd_type,
+            "type": "set_velocity",
             "speed_ms": speed,
             "heading_deg": heading,
             "vertical_ms": vertical,
