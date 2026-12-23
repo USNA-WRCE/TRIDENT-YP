@@ -198,6 +198,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
   const [voiceSelectedLocation, setVoiceSelectedLocation] = useState<{ latitude: number; longitude: number } | null>(null);
   const [voiceConfirmationMode, setVoiceConfirmationMode] = useState<"risky" | "all" | "none">("risky");
   const [streamVehicleId, setStreamVehicleId] = useState<string | null>(null);
+  const [streamCameraId, setStreamCameraId] = useState<string | null>(null);
   const [preferredWaypointVehicleId, setPreferredWaypointVehicleId] = useState<string | null>(null);
   const [waypointMarkers, setWaypointMarkers] = useState<Record<string, WaypointMarker>>({});
   const [mobModalOpen, setMobModalOpen] = useState(false);
@@ -903,11 +904,16 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           vehicles={vehicles}
           serverConnected={connected}
           brandLogoUrl={BRAND_LOGO_URL}
-          onOpenStream={(vehicleId) => setStreamVehicleId(vehicleId)}
+          onOpenStream={(vehicleId) => {
+            setStreamCameraId(null);
+            setStreamVehicleId(vehicleId);
+          }}
         />
         {streamVehicleId && (
           <VideoViewer
+            key={`${streamVehicleId}:${streamCameraId ?? ""}`}
             vehicleId={streamVehicleId}
+            preferredCameraId={streamCameraId}
             streams={
               vehicles[streamVehicleId]?.video?.streams ??
               (vehicles[streamVehicleId]?.video?.playback_url
@@ -918,6 +924,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                   }])
             }
             onClose={() => setStreamVehicleId(null)}
+            vehicle={vehicles[streamVehicleId]}
+            shipVehicles={shipVehicles}
+            hud3DSettings={{ cesiumIonToken, serverIonConfigured, googleMapsApiKey, mapSource: renderedMapSource }}
           />
         )}
       </div>
@@ -1885,6 +1894,7 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
           onToggle3DHud={() => setShow3DHud((value) => !value)}
           shipVehicle={yp}
           canCommand={!VIEW_MODE || isSimVehicle(selected.vehicle_id)}
+          canConfigureVideo={!VIEW_MODE && currentUser.permissions.includes("manage_video_streams")}
           landOnBoatReady={Boolean(rtbFollowState[selected.vehicle_id])}
           onClose={() => setSelected(null)}
           onPopOutHud={() => {
@@ -1944,7 +1954,8 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
             setPreferredWaypointVehicleId(selected.vehicle_id);
             setSelected(null);
           }}
-          onStreamVideo={() => {
+          onStreamVideo={(cameraId) => {
+            setStreamCameraId(cameraId ?? null);
             setStreamVehicleId(selected.vehicle_id);
             setSelected(null);
           }}
@@ -1972,7 +1983,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
 
       {streamVehicleId && (
         <VideoViewer
+          key={`${streamVehicleId}:${streamCameraId ?? ""}`}
           vehicleId={streamVehicleId}
+          preferredCameraId={streamCameraId}
           // Prefer the dynamic streams array; otherwise turn the canonical
           // server-published playback_url into a single displayable stream.
           streams={
@@ -1985,6 +1998,9 @@ function GroundStation({ currentUser, onLogout }: { currentUser: CurrentUser; on
                 }])
           }
           onClose={() => setStreamVehicleId(null)}
+          vehicle={vehicles[streamVehicleId]}
+          shipVehicles={shipVehicles}
+          hud3DSettings={{ cesiumIonToken, serverIonConfigured, googleMapsApiKey, mapSource: renderedMapSource }}
         />
       )}
 

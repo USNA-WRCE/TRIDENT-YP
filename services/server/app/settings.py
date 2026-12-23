@@ -87,6 +87,7 @@ APPLICATION_SETTING_DEFAULTS: dict[str, Any] = {
         "starboard": {"x_m": 0.0, "y_m": 1.0, "z_m": 2.0, "heading_deg": 90.0, "tilt_deg": 0.0, "pan_zero_deg": 0.0, "hfov_deg": 70.0, "vfov_deg": 45.0},
         "aft": {"x_m": -2.0, "y_m": 0.0, "z_m": 2.0, "heading_deg": 180.0, "tilt_deg": 0.0, "pan_zero_deg": 0.0, "hfov_deg": 70.0, "vfov_deg": 45.0},
     },
+    "virtual_cameras": {},
 }
 
 
@@ -139,6 +140,9 @@ def normalize_application_settings(payload: dict[str, Any]) -> dict[str, Any]:
                     normalized_camera[field] = number % 360.0 if field.endswith("_deg") else number
                 normalized_cameras[str(camera_id)] = normalized_camera
             value = normalized_cameras
+        elif key == "virtual_cameras":
+            if not isinstance(value, dict):
+                raise ValueError("virtual_cameras must be an object")
         elif key == "yp_role_vehicle_id":
             value = str(value).strip() if value and str(value).strip() else None
         elif key == "voice_confirmation_mode":

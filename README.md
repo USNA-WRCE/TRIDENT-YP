@@ -547,6 +547,41 @@ curl -X PUT http://localhost:8000/api/video/streams/blueboat-03 \
 
 MAVLink camera discovery probes `<camera-host>:8889` after bridge connection and every 60 seconds. On success it publishes `http://<camera-host>:8889/cam/whep`. The `yp-server` container must be able to reach that host and port. A failed probe does not erase an existing stream. The optional Camera Host field is sent as `camera_host`; when omitted, host-based `tcp:`, `tcpout:`, `udpout:`, and `udpbcast:` URLs can provide the host. Serial URLs, inbound/wildcard listeners, `0.0.0.0`, and `localhost` require an explicit camera host. The probe checks raw TCP reachability; the browser negotiates WHEP only when video is opened.
 
+### Virtual 3D cameras
+
+`docker compose up --build` includes MediaMTX and a virtual-camera renderer manager. In a vehicle's **Virtual Cam** panel, configure the body-frame position, orientation, field of view, and frame rate, then save and press the start button. Starting requires the `manage_video_streams` permission. Press stop to release the renderer and encoder; closing the UI does not stop a running camera. Cameras and their mounts are saved, but all cameras start stopped after a server restart. Chromium is launched only while at least one camera is active.
+
+The renderer uses the same Cesium 3D tiles and vehicle telemetry as the 3D HUD, without HUD overlays. It needs a server-side `CESIUM_ION_TOKEN` or the relevant Google photorealistic 3D tiles already in the server's 3D tile cache; browser-only map credentials are not available to the renderer. The camera must have valid position and heading telemetry. Software rendering can be CPU-intensive, especially with several cameras or high resolution.
+
+The renderer tries GPU WebGL when a compatible GPU is available inside the container, and logs a warning before falling back to software otherwise. GPU access requires host drivers and a supported Docker GPU passthrough configuration; installing the image does not install host drivers. Without passthrough, the standard Compose stack uses software rendering.
+
+On Linux hosts with AMD or Intel GPUs and compatible Mesa Vulkan drivers, pass the GPU override whenever starting the stack. Select the host render node for the desired GPU; `ls -l /dev/dri/by-path` can help identify it.
+
+```sh
+export VIRTUAL_CAMERA_DRI_DEVICE=/dev/dri/renderD128
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build -d
+```
+
+For NVIDIA on Linux, install the host NVIDIA driver and configure the NVIDIA Container Toolkit for Docker, then use:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up --build -d
+```
+
+Docker Desktop on Windows requires the WSL 2 backend and supported host drivers for GPU passthrough. Docker documents NVIDIA GPU support for compute workloads; hardware WebGL/Vulkan in this renderer is not guaranteed on Windows. The standard stack can use software rendering when running Linux containers. NVIDIA and Windows GPU configurations have not been verified by this project.
+
+Check `docker compose logs virtual-camera-renderer` after starting a camera to see the selected GPU or software fallback. Set `VIRTUAL_CAMERA_RENDER_MODE=software` to skip GPU probing, or `VIRTUAL_CAMERA_RENDER_MODE=gpu` to require hardware and fail instead of falling back. If an override requests a missing device or NVIDIA runtime, Docker may fail before the renderer can fall back; omit that override or fix the host setup. GPU access and performance depend on the host driver and hardware.
+
+For access from other machines, set `VIRTUAL_CAMERA_PUBLIC_HOST` to the Docker host's reachable IP address or DNS name before starting Compose. To advertise multiple WebRTC addresses instead, set `VIRTUAL_CAMERA_WEBRTC_HOSTS` to a comma-separated list; leave `VIRTUAL_CAMERA_PUBLIC_HOST` unset to use the viewer's current hostname for copied endpoints. The stream endpoints are shown in the viewer:
+
+- RTSP: `rtsp://<host>:8554/<camera-id>`
+- WebRTC WHEP: `http://<host>:8889/<camera-id>/whep` (also requires UDP port 8189 for ICE)
+- MJPEG: `http://<host>:8000/api/virtual-cameras/<camera-id>/stream.mjpg`
+
+Use the viewer's **Open WebRTC player** link to watch in a browser. RTSP requires an RTSP-capable player, and the WHEP URL is a signaling endpoint for compatible applications, not a browser page. Opening a specific virtual camera from its vehicle panel selects that camera; the general stream button retains the physical stream as its default.
+
+Ports 8554, 8889, and UDP 8189 must be available on the host. MediaMTX endpoints are not authenticated by default; restrict network access to trusted clients. When using HTTPS, an HTTP WHEP URL is subject to browser mixed-content restrictions. For troubleshooting, check `docker compose logs virtual-camera-renderer mediamtx yp-server`; an active camera without frames may be waiting for telemetry, tiles, or the renderer.
+
 ## Axis cameras and tracking
 
 Configure reachable Axis camera IPs in the `yp-server` environment and

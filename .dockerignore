@@ -12,6 +12,10 @@
 data
 screenshots
 web
+!web/
+web/*
+!web/package.json
+!web/package-lock.json
 media
 logos
 companion_vehicle_software

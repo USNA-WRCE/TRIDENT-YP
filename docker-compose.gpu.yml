@@ -1,0 +1,4 @@
+services:
+  virtual-camera-renderer:
+    devices:
+      - "${VIRTUAL_CAMERA_DRI_DEVICE:-/dev/dri/renderD128}:${VIRTUAL_CAMERA_DRI_DEVICE:-/dev/dri/renderD128}"

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Activity, Anchor, Brush, CircleDashed, ExternalLink, Maximize2, PlaneTakeoff, Power, PowerOff, RotateCcw, Route, Video, X } from "lucide-react";
+import { Activity, Anchor, Brush, Camera, CircleDashed, ExternalLink, Maximize2, PlaneTakeoff, Plus, Power, PowerOff, RotateCcw, Route, Trash2, Video, X } from "lucide-react";
 
-import type { Vehicle, VehicleType } from "../types";
+import { deleteVirtualCamera, setVirtualCameraActive, upsertVirtualCamera } from "../api";
+import type { Vehicle, VehicleType, VirtualCameraConfig } from "../types";
 import { calculateRelativePosition } from "../utils/geo";
 import { isSarBehavior } from "../utils/behavior";
 import styles from "./VehicleModal.module.css";
@@ -12,6 +13,7 @@ type VehicleModalProps = {
   shipVehicle?: Vehicle;
   shipVehicles: Vehicle[];
   canCommand?: boolean;
+  canConfigureVideo?: boolean;
   landOnBoatReady?: boolean;
   onClose: () => void;
   onPopOutHud: () => void;
@@ -22,7 +24,8 @@ type VehicleModalProps = {
   onRtb: () => void;
   onEndSar: () => void;
   onWaypoint: () => void;
-  onStreamVideo: () => void;
+  onStreamVideo: (cameraId?: string) => void;
+  onVirtualCamerasChanged?: (cameras: VirtualCameraConfig[]) => void;
   onColorSave: (color: string) => void;
   onSetMode: (mode: string) => void;
   onArm: () => void;
@@ -84,6 +87,7 @@ export function VehicleModal({
   shipVehicle,
   shipVehicles,
   canCommand = true,
+  canConfigureVideo = true,
   landOnBoatReady = false,
   onClose,
   onPopOutHud,
@@ -95,6 +99,7 @@ export function VehicleModal({
   onEndSar,
   onWaypoint,
   onStreamVideo,
+  onVirtualCamerasChanged,
   onColorSave,
   onSetMode,
   onArm,
@@ -107,9 +112,30 @@ export function VehicleModal({
   const [showColorPalette, setShowColorPalette] = useState(false);
   const [showModeSelector, setShowModeSelector] = useState(false);
   const [showTakeoffPanel, setShowTakeoffPanel] = useState(false);
+  const [showVirtualCamPanel, setShowVirtualCamPanel] = useState(false);
   const [takeoffAltitudeM, setTakeoffAltitudeM] = useState(15);
   const [draftColor, setDraftColor] = useState(vehicleMarkerColor(vehicle));
-  const canStreamVideo = Boolean(vehicle.video?.enabled && ((Array.isArray(vehicle.video?.streams) && vehicle.video.streams.length > 0) || Boolean(vehicle.video?.playback_url)));
+
+  // Virtual camera form state
+  const defaultCamId = `${vehicle.vehicle_id.replace(/[^a-zA-Z0-9_-]/g, "-")}-vcam1`;
+  const [vcamId, setVcamId] = useState(defaultCamId);
+  const [vcamName, setVcamName] = useState(`${vehicle.vehicle_id} Virtual Cam`);
+  const [vcamForwardM, setVcamForwardM] = useState(0);
+  const [vcamRightM, setVcamRightM] = useState(0);
+  const [vcamUpM, setVcamUpM] = useState(0);
+  const [vcamYawDeg, setVcamYawDeg] = useState(0);
+  const [vcamPitchDeg, setVcamPitchDeg] = useState(0);
+  const [vcamRollDeg, setVcamRollDeg] = useState(0);
+  const [vcamFovDeg, setVcamFovDeg] = useState(70);
+  const [vcamFps, setVcamFps] = useState(15);
+  const [vcamStatusMsg, setVcamStatusMsg] = useState<string | null>(null);
+  const [vcamSaving, setVcamSaving] = useState(false);
+
+  const attachedVirtualCams: VirtualCameraConfig[] = vehicle.virtual_cameras ?? [];
+  const canStreamVideo = Boolean(
+    attachedVirtualCams.length > 0 ||
+    (vehicle.video?.enabled && ((Array.isArray(vehicle.video?.streams) && vehicle.video.streams.length > 0) || Boolean(vehicle.video?.playback_url))),
+  );
   const modalRef = useRef<HTMLDivElement | null>(null);
   const relativePos = shipVehicle && vehicle.vehicle_id !== shipVehicle.vehicle_id ? calculateRelativePosition(shipVehicle, vehicle) : null;
   const [frame, setFrame] = useState(() => ({ x: 20, y: Math.max(20, window.innerHeight - 480), width: Math.min(340, Math.max(280, window.innerWidth - 24)) }));
@@ -124,7 +150,7 @@ export function VehicleModal({
     return { width, x: Math.min(Math.max(padding, candidate.x), maxX), y: Math.min(Math.max(padding, candidate.y), maxY) };
   };
 
-  useEffect(() => { setFrame((current) => clampFrameToViewport(current)); }, [vehicle.vehicle_id, showColorPalette, showModeSelector, showTakeoffPanel]);
+  useEffect(() => { setFrame((current) => clampFrameToViewport(current)); }, [vehicle.vehicle_id, showColorPalette, showModeSelector, showTakeoffPanel, showVirtualCamPanel]);
   useEffect(() => {
     const onResize = () => setFrame((current) => clampFrameToViewport(current));
     window.addEventListener("resize", onResize);
@@ -199,7 +225,10 @@ export function VehicleModal({
           <button className={styles.primary} onClick={() => setShowTakeoffPanel((value) => !value)}><PlaneTakeoff size={18} />Takeoff{showTakeoffPanel && <X size={14} aria-label="Close takeoff panel" />}</button>
         )}
         {canCommand && modesForVehicle(vehicle).length > 0 && <button className={styles.secondary} onClick={() => setShowModeSelector((value) => !value)}>Settings{showModeSelector && <X size={14} aria-label="Close mode selector" />}</button>}
-        {canStreamVideo && <button className={styles.stream} onClick={onStreamVideo}><Video size={18} />Stream Video</button>}
+        {canStreamVideo && <button className={styles.stream} onClick={() => onStreamVideo()}><Video size={18} />Stream Video</button>}
+        <button className={styles.secondary} onClick={() => setShowVirtualCamPanel((value) => !value)} title="Attach or configure 3D virtual cameras on this vehicle">
+          <Camera size={18} />Virtual Cam{showVirtualCamPanel && <X size={14} aria-label="Close virtual camera panel" />}
+        </button>
         {canCommand && <button className={styles.primary} onClick={onWaypoint}><Route size={18} />Waypoint</button>}
         
         {/* OpenMCT Analysis Button */}
@@ -207,6 +236,300 @@ export function VehicleModal({
           <Activity size={18} />Analyze Data
         </button>
       </div>
+      {showVirtualCamPanel && (
+        <div className={styles.colorPanel} style={{ display: "flex", flexDirection: "column", gap: "8px", fontSize: "12px" }}>
+          <div style={{ fontWeight: 700, color: "#0f172a", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>Attached 3D Virtual Cameras</span>
+            {canConfigureVideo && (
+              <button
+                type="button"
+                className={styles.secondary}
+                style={{ minHeight: "24px", padding: "2px 8px", fontSize: "11px" }}
+                onClick={() => {
+                  const cleanVid = vehicle.vehicle_id.replace(/[^a-zA-Z0-9_-]/g, "-");
+                  let nextIdx = 1;
+                  while (attachedVirtualCams.some((camera) => camera.camera_id === `${cleanVid}-vcam${nextIdx}`)) nextIdx += 1;
+                  setVcamId(`${cleanVid}-vcam${nextIdx}`);
+                  setVcamName(`${vehicle.vehicle_id} Cam ${nextIdx}`);
+                  setVcamForwardM(0);
+                  setVcamRightM(0);
+                  setVcamUpM(0);
+                  setVcamYawDeg(0);
+                  setVcamPitchDeg(0);
+                  setVcamRollDeg(0);
+                  setVcamFovDeg(70);
+                }}
+              >
+                <Plus size={12} /> New Slot
+              </button>
+            )}
+          </div>
+          {attachedVirtualCams.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+              {attachedVirtualCams.map((cam) => (
+                <div
+                  key={cam.camera_id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    background: "#f1f5f9",
+                    padding: "4px 8px",
+                    borderRadius: "6px",
+                    gap: "6px",
+                  }}
+                >
+                  <div
+                    style={{ cursor: "pointer", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                    title="Click to load into editor"
+                    onClick={() => {
+                      setVcamId(cam.camera_id);
+                      setVcamName(cam.name);
+                      setVcamForwardM(cam.mount.forward_m ?? 0);
+                      setVcamRightM(cam.mount.right_m ?? 0);
+                      setVcamUpM(cam.mount.up_m ?? 0);
+                      setVcamYawDeg(cam.mount.yaw_deg ?? 0);
+                      setVcamPitchDeg(cam.mount.pitch_deg ?? 0);
+                      setVcamRollDeg(cam.mount.roll_deg ?? 0);
+                      setVcamFovDeg(cam.mount.fov_deg ?? 70);
+                      setVcamFps(cam.fps ?? 15);
+                    }}
+                  >
+                    <strong>{cam.name}</strong>{" "}
+                    <span style={{ color: "#64748b", fontSize: "11px" }}>
+                      ({cam.camera_id}) {cam.active ? (cam.streaming ? "Live" : "Starting / unavailable") : "Stopped"} [{cam.mount.forward_m ?? 0},{cam.mount.right_m ?? 0},{cam.mount.up_m ?? 0}m | {cam.mount.yaw_deg ?? 0}°,{cam.mount.pitch_deg ?? 0}°]
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: "4px" }}>
+                    <button
+                      type="button"
+                      className={styles.stream}
+                      style={{ minHeight: "24px", padding: "2px 6px", fontSize: "11px" }}
+                      title="Open in Stream Viewer"
+                      onClick={() => onStreamVideo(cam.camera_id)}
+                    >
+                      <Video size={12} />
+                    </button>
+                    {canConfigureVideo && (
+                      <button
+                        type="button"
+                        className={styles.secondary}
+                        style={{ minHeight: "24px", padding: "2px 6px", fontSize: "11px" }}
+                        disabled={vcamSaving}
+                        title={cam.active ? "Stop camera" : "Start camera"}
+                        onClick={async () => {
+                          setVcamSaving(true);
+                          try {
+                            await setVirtualCameraActive(cam.camera_id, !cam.active);
+                            setVcamStatusMsg(`${cam.active ? "Stopped" : "Starting"} ${cam.camera_id}`);
+                          } catch (err) {
+                            setVcamStatusMsg(err instanceof Error ? err.message : "Camera action failed");
+                          } finally {
+                            setVcamSaving(false);
+                          }
+                        }}
+                      >
+                        {cam.active ? <PowerOff size={12} /> : <Power size={12} />}
+                      </button>
+                    )}
+                    {canConfigureVideo && (
+                      <button
+                        type="button"
+                        className={styles.danger}
+                        style={{ minHeight: "24px", padding: "2px 6px", fontSize: "11px" }}
+                        title="Remove virtual camera"
+                        onClick={async () => {
+                          try {
+                            await deleteVirtualCamera(cam.camera_id);
+                            onVirtualCamerasChanged?.(attachedVirtualCams.filter((c) => c.camera_id !== cam.camera_id));
+                            setVcamStatusMsg(`Removed ${cam.camera_id}`);
+                          } catch (err) {
+                            setVcamStatusMsg(err instanceof Error ? err.message : "Delete failed");
+                          }
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#475569", fontSize: "11px" }}>Stream ID (RTSP/WHEP path)</span>
+              <input
+                type="text"
+                value={vcamId}
+                onChange={(e) => setVcamId(e.target.value)}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#475569", fontSize: "11px" }}>Label</span>
+              <input
+                type="text"
+                value={vcamName}
+                onChange={(e) => setVcamName(e.target.value)}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+          </div>
+          <div style={{ fontWeight: 600, color: "#475569", fontSize: "11px", marginTop: "2px" }}>
+            Mount Point Offset (Body Frame Meters)
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "6px" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Forward +X (m)</span>
+              <input
+                type="number"
+                step={0.5}
+                value={vcamForwardM}
+                onChange={(e) => setVcamForwardM(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Right +Y (m)</span>
+              <input
+                type="number"
+                step={0.5}
+                value={vcamRightM}
+                onChange={(e) => setVcamRightM(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Up +Z (m)</span>
+              <input
+                type="number"
+                step={0.5}
+                value={vcamUpM}
+                onChange={(e) => setVcamUpM(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+          </div>
+          <div style={{ fontWeight: 600, color: "#475569", fontSize: "11px", marginTop: "2px" }}>
+            Mount Angle Offset (Degrees Relative to Vehicle)
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "6px" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Yaw (° CW)</span>
+              <input
+                type="number"
+                step={5}
+                value={vcamYawDeg}
+                onChange={(e) => setVcamYawDeg(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Pitch (° +Up/-Dn)</span>
+              <input
+                type="number"
+                step={5}
+                min={-90}
+                max={90}
+                value={vcamPitchDeg}
+                onChange={(e) => setVcamPitchDeg(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Roll (°)</span>
+              <input
+                type="number"
+                step={5}
+                value={vcamRollDeg}
+                onChange={(e) => setVcamRollDeg(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>HFOV (°)</span>
+              <input
+                type="number"
+                min={10}
+                max={160}
+                step={5}
+                value={vcamFovDeg}
+                onChange={(e) => setVcamFovDeg(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ color: "#64748b", fontSize: "10px" }}>Stream FPS</span>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                step={1}
+                value={vcamFps}
+                onChange={(e) => setVcamFps(Number(e.target.value))}
+                style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "4px" }}
+              />
+            </label>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginTop: "4px" }}>
+            <button
+              type="button"
+              className={styles.primary}
+              disabled={vcamSaving || !canConfigureVideo}
+              style={{ minHeight: "30px", padding: "0 12px", fontSize: "12px" }}
+              onClick={async () => {
+                setVcamSaving(true);
+                setVcamStatusMsg(null);
+                try {
+                  const saved = await upsertVirtualCamera(vcamId.trim(), {
+                    vehicle_id: vehicle.vehicle_id,
+                    name: vcamName.trim() || `${vehicle.vehicle_id} Virtual Cam`,
+                    enabled: true,
+                    fps: vcamFps,
+                    mount: {
+                      forward_m: vcamForwardM,
+                      right_m: vcamRightM,
+                      up_m: vcamUpM,
+                      yaw_deg: vcamYawDeg,
+                      pitch_deg: vcamPitchDeg,
+                      roll_deg: vcamRollDeg,
+                      fov_deg: vcamFovDeg,
+                    },
+                  });
+                  const updatedList = [
+                    ...attachedVirtualCams.filter((c) => c.camera_id !== saved.camera_id),
+                    saved,
+                  ];
+                  onVirtualCamerasChanged?.(updatedList);
+                  setVcamStatusMsg(`Saved ${saved.camera_id}. Start it to publish the stream.`);
+                } catch (err) {
+                  setVcamStatusMsg(err instanceof Error ? err.message : "Failed to save virtual camera");
+                } finally {
+                  setVcamSaving(false);
+                }
+              }}
+            >
+              {vcamSaving ? "Saving..." : "Save & Attach Virtual Camera"}
+            </button>
+            <button
+              type="button"
+              className={styles.stream}
+              style={{ minHeight: "30px", padding: "0 10px", fontSize: "12px" }}
+              onClick={() => onStreamVideo(vcamId)}
+            >
+              Open Stream
+            </button>
+          </div>
+          {vcamStatusMsg && (
+            <div style={{ fontSize: "11px", color: "#334155", background: "#e2e8f0", padding: "4px 6px", borderRadius: "4px" }}>
+              {vcamStatusMsg}
+            </div>
+          )}
+        </div>
+      )}
       {showColorPalette && <div className={styles.colorPanel}><div className={styles.colorSwatches}>{VEHICLE_COLOR_PALETTE.map((color) => <button key={color} className={`${styles.colorSwatch} ${draftColor === color ? styles.selected : ""}`} style={{ backgroundColor: color }} title={color} onClick={() => { setDraftColor(color); onColorSave(color); }} />)}</div></div>}
       {showTakeoffPanel && TAKEOFF_CAPABLE_TYPES.includes(vehicle.vehicle_type) && (
         <div className={styles.colorPanel}>

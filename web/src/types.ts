@@ -17,6 +17,54 @@ export interface RelativeWaypoint {
   yaw_deg?: number;
 }
 
+export interface VirtualCameraMount {
+  forward_m?: number;
+  right_m?: number;
+  up_m?: number;
+  yaw_deg?: number;
+  pitch_deg?: number;
+  roll_deg?: number;
+  fov_deg?: number;
+}
+
+export interface VirtualCameraStreamEndpoints {
+  url: string;
+  rtsp_url: string;
+  webrtc_url: string;
+  mjpeg_url: string;
+  snapshot_url: string;
+}
+
+export interface VirtualCameraConfig {
+  camera_id: string;
+  vehicle_id: string;
+  name: string;
+  enabled: boolean;
+  active: boolean;
+  fps: number;
+  width: number;
+  height: number;
+  mount: VirtualCameraMount;
+  endpoints: VirtualCameraStreamEndpoints;
+  streaming?: boolean;
+  last_frame_at?: number | null;
+  frame_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface VehicleVideoStreamEntry {
+  label: string;
+  url: string;
+  kind?: "external" | "virtual3d";
+  camera_id?: string;
+  rtsp_url?: string;
+  webrtc_url?: string;
+  mjpeg_url?: string;
+  snapshot_url?: string;
+  mount?: VirtualCameraMount;
+}
+
 export interface Vehicle {
   marker_color?: string;
   iconColor?: string;
@@ -30,11 +78,9 @@ export interface Vehicle {
     enabled?: boolean;
     // Canonical server-published stream (e.g. from MAVLink camera discovery).
     playback_url?: string;
-    streams?: {
-      label: string;
-      url: string;
-    }[];
+    streams?: VehicleVideoStreamEntry[];
   };
+  virtual_cameras?: VirtualCameraConfig[];
   position?: Position;
   history?: Position[];
   heading?: number;

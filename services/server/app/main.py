@@ -48,6 +48,15 @@ from app.yolo_models import (
     get_settings as get_active_yolo_settings,
     load_persisted_settings as load_yolo_model_settings,
 )
+from app.virtual_cameras import (
+    initialize_renderer_secret,
+    list_virtual_cameras_for_vehicle,
+    load_virtual_camera_settings,
+    router as virtual_cameras_router,
+    set_virtual_camera_callbacks,
+    shutdown_virtual_cameras,
+    virtual_camera_stream_entries_for_vehicle,
+)
 from app.settings import get_deconfliction_settings, update_deconfliction_settings
 from app.settings import APPLICATION_SETTING_DEFAULTS, get_application_settings, update_application_settings
 from app.tiles import router as tile_router, TILE_MAX_CACHE_AGE_SECONDS
@@ -158,6 +167,7 @@ app.include_router(tile_router)
 app.include_router(auth_router)
 app.include_router(axis_camera_router)
 app.include_router(yolo_models_router)
+app.include_router(virtual_cameras_router)
 
 
 @app.middleware("http")
@@ -515,6 +525,8 @@ async def startup() -> None:
     _server_start_time = datetime.now(timezone.utc)
     load_yolo_model_settings()
     load_axis_camera_settings()
+    load_virtual_camera_settings()
+    initialize_renderer_secret()
 
     persisted_settings = get_application_settings()
     settings.update(persisted_settings)
@@ -538,6 +550,19 @@ async def startup() -> None:
     set_axis_camera_broadcast(broadcast_ui)
     set_yolo_models_broadcast(broadcast_ui)
     set_yolo_models_detector_sender(send_to_detector)
+
+    async def _broadcast_vehicle_virtual_camera_change(vid: str) -> None:
+        v = vehicles.get(vid)
+        if v:
+            await broadcast_ui({"op": "vehicle_update", "vehicle": public_vehicle(v)})
+
+    def _virtual_camera_renderer_state() -> dict[str, Any]:
+        return {
+            "vehicles": [{k: v for k, v in public_vehicle(vehicle).items() if k != "history"} for vehicle in vehicles.values()],
+            "cesium_ion_configured": bool(os.getenv("CESIUM_ION_TOKEN", "").strip()),
+        }
+
+    set_virtual_camera_callbacks(broadcast_ui, _broadcast_vehicle_virtual_camera_change, _virtual_camera_renderer_state)
     
     # Start deconfliction check task
     deconfliction_task = asyncio.create_task(_deconfliction_check_loop())
@@ -553,6 +578,7 @@ async def shutdown() -> None:
     for handle in list(_vehicle_expiry_handles.values()):
         handle.cancel()
     _vehicle_expiry_handles.clear()
+    await shutdown_virtual_cameras()
     tasks = [
         task for task in (
             rtcm_task, rtcm_watchdog_task, cleanup_task, deconfliction_task,
@@ -4529,13 +4555,34 @@ def public_vehicle(vehicle: dict[str, Any]) -> dict[str, Any]:
     snapshot = {k: v for k, v in vehicle.items() if not k.startswith("_")}
     if isinstance(snapshot.get("history"), deque):
         snapshot["history"] = list(snapshot["history"])
-    
+
+    vid = str(snapshot.get("vehicle_id") or "")
     # Allow the vehicle's dynamic video payload to override the static server config
     if "video" not in snapshot:
-        entry = video_streams.get(str(snapshot.get("vehicle_id") or ""))
+        entry = video_streams.get(vid)
         if entry:
             snapshot["video"] = public_video_stream(entry)
-            
+
+    # Attach configured virtual cameras and merge enabled virtual camera streams into video.streams
+    vcams = list_virtual_cameras_for_vehicle(vid, enabled_only=False)
+    if vcams:
+        snapshot["virtual_cameras"] = vcams
+    vcam_streams = virtual_camera_stream_entries_for_vehicle(vid)
+    if vcam_streams:
+        base_video = dict(snapshot.get("video") or {"vehicle_id": vid, "enabled": True})
+        existing_streams = list(base_video.get("streams") or [])
+        existing_urls = {s.get("url") for s in existing_streams if isinstance(s, dict)}
+        playback_url = base_video.get("playback_url")
+        if playback_url and playback_url not in existing_urls:
+            existing_streams.insert(0, {"label": "Camera", "url": playback_url})
+        for vs in vcam_streams:
+            if vs["url"] not in existing_urls:
+                existing_streams.append(vs)
+        base_video["streams"] = existing_streams
+        if not base_video.get("playback_url"):
+            base_video["playback_url"] = vcam_streams[0]["url"]
+        snapshot["video"] = base_video
+
     return snapshot
 
 

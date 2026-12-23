@@ -72,6 +72,8 @@ services:
       LOG_EXPORT_DIR: /data/logs
       ARTIFACTS_DIR: /data/artifacts
       AXIS_CAMERA_AFT_HEADING_DEG: "180"
+      VIRTUAL_CAMERA_RENDERER_SECRET_FILE: /run/virtual-camera/secret
+      MEDIAMTX_PUBLIC_HOST: ${VIRTUAL_CAMERA_PUBLIC_HOST:-}
     volumes:
       - ./data/artifacts:/data/artifacts
       - ./data/auth:/data/auth
@@ -81,6 +83,7 @@ services:
       - ./data/logs:/data/logs
       - ./data/vosk_models:/data/vosk_models:ro
       - ./data/piper_voice:/data/voice_models:ro
+      - virtual-camera-auth:/run/virtual-camera
     depends_on:
       influxdb:
         condition: service_healthy
@@ -117,6 +120,32 @@ services:
     depends_on:
       yp-server:
         condition: service_healthy
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.15.6
+    ports:
+      - "8554:8554"
+      - "8889:8889"
+      - "8189:8189/udp"
+    environment:
+      MTX_WEBRTCADDITIONALHOSTS: ${VIRTUAL_CAMERA_WEBRTC_HOSTS:-${VIRTUAL_CAMERA_PUBLIC_HOST:-127.0.0.1}}
+
+  virtual-camera-renderer:
+    build:
+      context: .
+      dockerfile: services/virtual_camera_renderer/Dockerfile
+    restart: unless-stopped
+    environment:
+      VIRTUAL_CAMERA_RENDER_MODE: ${VIRTUAL_CAMERA_RENDER_MODE:-auto}
+    volumes:
+      - virtual-camera-auth:/run/virtual-camera:ro
+    depends_on:
+      yp-server:
+        condition: service_healthy
+      web:
+        condition: service_started
+      mediamtx:
+        condition: service_started
 
   https-proxy:
     image: caddy:2-alpine
@@ -482,3 +511,4 @@ volumes:
   influx-data:
   caddy-data:
   caddy-config:
+  virtual-camera-auth:

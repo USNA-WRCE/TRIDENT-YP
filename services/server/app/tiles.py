@@ -5,18 +5,24 @@ import asyncio
 import email.utils
 import hashlib
 import json
+import logging
 import os
+import posixpath
+import threading
 import time
-from collections import defaultdict
+import zlib
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
 
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.auth import get_current_user
+from app.tile_3d_index import Google3DIndex, descriptor_mapping
+from app.virtual_cameras import is_virtual_camera_renderer
 
 TILE_DIR = Path(os.getenv("TILE_DIR", "/data/tiles"))
 TILE_CACHE_DIR = Path(os.getenv("TILE_CACHE_DIR", "/data/tile-cache"))
@@ -45,18 +51,75 @@ router = APIRouter()
 tile_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 tile_http_client: Optional[httpx.AsyncClient] = None
 unavailable_3d_hosts: set[str] = set()
+logger = logging.getLogger(__name__)
+_descriptor_index_lock = threading.Lock()
+_descriptor_pending_lock = threading.Lock()
+_descriptor_index_root: Optional[Path] = None
+_descriptor_building_root: Optional[Path] = None
+_descriptor_pending: dict[Path, set[Path]] = defaultdict(set)
+_descriptor_index: dict[str, tuple[Path, ...]] = {}
+_descriptor_files: set[str] = set()
+_descriptor_revision = 0
+_recovery_cache_lock = threading.Lock()
+_recovery_locks = [threading.Lock() for _ in range(64)]
+_recovery_cache: OrderedDict[tuple[Path, bytes, int], tuple[bytes, tuple[Path, ...]]] = OrderedDict()
+_persistent_index_lock = threading.Lock()
+_persistent_index: Optional[Google3DIndex] = None
+_index_stop = threading.Event()
+_index_task: Optional[asyncio.Task[None]] = None
+
+
+def persistent_google_index() -> Google3DIndex:
+    global _persistent_index
+    root = (TILE_CACHE_DIR / "3d" / "tile.googleapis.com").resolve()
+    with _persistent_index_lock:
+        if _persistent_index is None or _persistent_index.root != root:
+            if _persistent_index is not None:
+                _persistent_index.close()
+            _persistent_index = Google3DIndex(TILE_CACHE_DIR.resolve())
+        return _persistent_index
+
+
+def reconcile_google_index() -> None:
+    global _descriptor_index_root
+    index = persistent_google_index()
+    logger.info("Reconciling persistent Google 3D cache index")
+    if index.reconcile(_index_stop):
+        with _descriptor_index_lock:
+            _descriptor_index_root = None
+        logger.info("Persistent Google 3D cache index is ready")
+
+
+async def background_google_index() -> None:
+    try:
+        await asyncio.to_thread(reconcile_google_index)
+    except Exception:
+        logger.exception("Persistent Google 3D cache indexing failed")
 
 
 @router.on_event("startup")
 async def startup() -> None:
-    global tile_http_client
+    global tile_http_client, _index_task
     TILE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     tile_http_client = httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+    _index_stop.clear()
+    _index_task = asyncio.create_task(background_google_index())
 
 
 @router.on_event("shutdown")
 async def shutdown() -> None:
-    global tile_http_client
+    global tile_http_client, _index_task, _persistent_index, _descriptor_index_root
+    _index_stop.set()
+    if _index_task:
+        await _index_task
+        _index_task = None
+    with _persistent_index_lock:
+        index = _persistent_index
+        _persistent_index = None
+    if index:
+        await asyncio.to_thread(index.close)
+    with _descriptor_index_lock:
+        _descriptor_index_root = None
     if tile_http_client:
         await tile_http_client.aclose()
         tile_http_client = None
@@ -105,6 +168,11 @@ async def tile_cache_status() -> dict[str, Any]:
         "min_ttl_seconds": MIN_TILE_TTL_SECONDS,
         "tile_max_cache_age_seconds": TILE_MAX_CACHE_AGE_SECONDS,
     }
+
+
+@router.get("/api/tile-cache/3d-index")
+async def tile_3d_index_status() -> dict[str, int | bool]:
+    return await asyncio.to_thread(lambda: persistent_google_index().status())
 
 
 @router.get("/tiles/osm/{z}/{x}/{y}.png", response_model=None)
@@ -164,7 +232,10 @@ async def cached_3d_tile(host: str, asset_path: str, request: Request):
 @router.get("/api/cesium-ion/{source}/v1/assets/2275207/endpoint", response_model=None)
 async def server_cesium_ion_endpoint(source: str, request: Request) -> Response:
     """Resolve the shared ion credential without sending it to the browser."""
-    if not get_current_user(request.cookies.get("auth_token")):
+    if not (
+        get_current_user(request.cookies.get("auth_token"))
+        or is_virtual_camera_renderer(request.cookies.get("virtual_camera_renderer"))
+    ):
         return JSONResponse({"error": "Authentication required"}, status_code=401)
     if source not in ("auto", "cache", "online"):
         return JSONResponse({"error": "Invalid map source"}, status_code=400)
@@ -555,7 +626,8 @@ async def serve_3d_tile(host: str, asset_path: str, request: Request, cache_only
     if cache_only:
         metadata = read_tile_metadata(metadata_path)
         if cache_path.is_file():
-            return tile_3d_file_response(
+            return await asyncio.to_thread(
+                tile_3d_file_response,
                 cache_path,
                 asset_path,
                 metadata,
@@ -563,6 +635,7 @@ async def serve_3d_tile(host: str, asset_path: str, request: Request, cache_only
                 volatile=True,
                 prune_uncached_children=asset_path.lower().endswith(".json"),
                 host=host,
+                recover_cached_versions=host.strip().lower() == "tile.googleapis.com",
             )
         return JSONResponse({"error": "3D tile not in cache"}, status_code=404, headers={"X-Tile-Cache": "empty"})
 
@@ -675,6 +748,12 @@ async def fetch_and_cache_3d_tile(
     temp_path = cache_path.with_name(f"{cache_path.name}.tmp")
     temp_path.write_bytes(data)
     temp_path.replace(cache_path)
+    if host == "tile.googleapis.com":
+        await asyncio.to_thread(lambda: persistent_google_index().record(cache_path))
+        root = (TILE_CACHE_DIR / "3d" / host).resolve()
+        with _descriptor_pending_lock:
+            if root == _descriptor_index_root or root == _descriptor_building_root:
+                _descriptor_pending[root].add(cache_path)
 
     new_metadata = {
         "source_url": f"https://{host}/{asset_path}",
@@ -689,7 +768,51 @@ async def fetch_and_cache_3d_tile(
     return tile_3d_file_response(cache_path, asset_path, new_metadata, cache_status="miss", volatile=volatile_descriptor)
 
 
-def prune_uncached_3d_tileset_bytes(raw_bytes: bytes, host: str, current_json_path: Path) -> bytes:
+def cached_google_descriptors() -> tuple[dict[str, tuple[Path, ...]], set[str], int]:
+    global _descriptor_index_root, _descriptor_building_root, _descriptor_index, _descriptor_files, _descriptor_revision
+    root = (TILE_CACHE_DIR / "3d" / "tile.googleapis.com").resolve()
+    persistent = persistent_google_index()
+    if not persistent.complete() and not persistent.reconcile(_index_stop, only_if_incomplete=True):
+        raise RuntimeError("3D cache indexing was interrupted")
+    with _descriptor_index_lock:
+        if _descriptor_index_root != root:
+            with _descriptor_pending_lock:
+                _descriptor_building_root = root
+            index, files = persistent.snapshot()
+            with _descriptor_pending_lock:
+                pending = _descriptor_pending.pop(root, set())
+                _descriptor_index_root = root
+                _descriptor_building_root = None
+            for path in pending:
+                files.add(str(path.relative_to(root)))
+                shape = persistent.shape_for(path)
+                if shape:
+                    index[shape] = tuple(set(index.get(shape, ())) | {path})
+            _descriptor_index = index
+            _descriptor_files = files
+            _descriptor_revision += 1
+        else:
+            with _descriptor_pending_lock:
+                pending = _descriptor_pending.pop(root, set())
+            if pending:
+                _descriptor_revision += 1
+                updates: dict[str, set[Path]] = defaultdict(set)
+                for path in pending:
+                    _descriptor_files.add(str(path.relative_to(root)))
+                    shape = persistent.shape_for(path)
+                    if shape:
+                        updates[shape].add(path)
+                if updates:
+                    index = _descriptor_index.copy()
+                    for key, paths in updates.items():
+                        index[key] = tuple(set(index.get(key, ())) | paths)
+                    _descriptor_index = index
+        return _descriptor_index, _descriptor_files, _descriptor_revision
+
+
+def prune_uncached_3d_tileset_bytes(
+    raw_bytes: bytes, host: str, current_json_path: Path, recover_cached_versions: bool = False,
+) -> bytes:
     """Filter a cached 3D Tiles JSON tree so it references only child tiles/tilesets present on disk."""
     try:
         data = json.loads(raw_bytes)
@@ -722,6 +845,77 @@ def prune_uncached_3d_tileset_bytes(raw_bytes: bytes, host: str, current_json_pa
             return None
         target, _, _ = provider_3d_paths(target_host, relative_path, parsed.query)
         return target if target.is_file() else None
+
+    if recover_cached_versions and current_host == "tile.googleapis.com":
+        host_dir = (TILE_CACHE_DIR / "3d" / current_host).resolve()
+        mapping = descriptor_mapping(data, host_dir, current_json_path)
+        key = mapping[0] if mapping else None
+        index, cached_files, _ = cached_google_descriptors() if key else ({}, set(), 0)
+        candidates = index.get(key, ()) if key else ()
+        if key and candidates and (len(candidates) > 1 or candidates[0] != current_json_path):
+            def cached_uri(uri: str, base_dir: Path) -> bool:
+                parsed = urlsplit(uri.strip())
+                if parsed.scheme and parsed.scheme.lower() != "https":
+                    return False
+                if parsed.hostname and parsed.hostname.lower() != current_host:
+                    return resolve_cached_path(uri, base_dir, current_host) is not None
+                clean = unquote(parsed.path)
+                if not clean:
+                    return False
+                relative = posixpath.normpath(
+                    clean.lstrip("/") if parsed.netloc or clean.startswith("/")
+                    else posixpath.join(str(base_dir.relative_to(host_dir)), clean)
+                )
+                if relative == ".." or relative.startswith("../"):
+                    return False
+                stable_params = sorted(
+                    (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                    if k not in VOLATILE_3D_QUERY_PARAMS
+                )
+                if stable_params:
+                    query_hash = hashlib.sha1(urlencode(stable_params).encode("utf-8")).hexdigest()[:12]
+                    relative = f"{relative}__q_{query_hash}"
+                return (relative in cached_files
+                        and resolve_cached_path(uri, base_dir, current_host) is not None)
+
+            missing: list[tuple[dict[str, Any], tuple[int, ...]]] = []
+
+            def find_missing(node: dict[str, Any], indices: tuple[int, ...]) -> None:
+                content = node.get("content")
+                uri = content.get("uri") if isinstance(content, dict) else None
+                if isinstance(uri, str) and not cached_uri(uri, parent_dir):
+                    missing.append((node, indices))
+                for position, child in enumerate(node.get("children", [])):
+                    if isinstance(child, dict):
+                        find_missing(child, (*indices, position))
+
+            find_missing(data["root"], ())
+            for candidate, mtime_ns, size, ctime_ns, payload in persistent_google_index().candidates(key):
+                if not missing:
+                    break
+                if candidate == current_json_path:
+                    continue
+                try:
+                    stat = candidate.stat()
+                    if (stat.st_mtime_ns, stat.st_size) != (mtime_ns, size) or (
+                        ctime_ns and stat.st_ctime_ns != ctime_ns
+                    ):
+                        continue
+                    old_references = json.loads(zlib.decompress(payload))
+                    if not isinstance(old_references, dict):
+                        raise ValueError("Invalid cached descriptor references")
+                except (OSError, ValueError, TypeError, zlib.error) as error:
+                    logger.warning("Cannot compare cached 3D descriptor %s: %s", candidate, error)
+                    continue
+
+                remaining = []
+                for node, indices in missing:
+                    old_uri = old_references.get(".".join(map(str, indices)))
+                    if isinstance(old_uri, str) and cached_uri(old_uri, candidate.parent):
+                        node["content"]["uri"] = old_uri
+                    else:
+                        remaining.append((node, indices))
+                missing = remaining
 
     def is_uri_usable_offline(uri: str, base_dir: Path) -> tuple[bool, bool]:
         target = resolve_cached_path(uri, base_dir, current_host)
@@ -792,6 +986,56 @@ def prune_uncached_3d_tileset_bytes(raw_bytes: bytes, host: str, current_json_pa
     return json.dumps(data).encode("utf-8")
 
 
+def recovered_google_tileset_bytes(raw_bytes: bytes, host: str, path: Path) -> bytes:
+    _, _, revision = cached_google_descriptors()
+    key = (path, hashlib.sha256(raw_bytes).digest(), revision)
+    with _recovery_locks[hash(path) % len(_recovery_locks)]:
+        with _recovery_cache_lock:
+            cached = _recovery_cache.get(key)
+            if cached and all(reference.is_file() for reference in cached[1]):
+                _recovery_cache.move_to_end(key)
+                return cached[0]
+            _recovery_cache.pop(key, None)
+
+        result = prune_uncached_3d_tileset_bytes(raw_bytes, host, path, recover_cached_versions=True)
+        try:
+            document = json.loads(result)
+            root = document.get("root") if isinstance(document, dict) else None
+            if not isinstance(root, dict):
+                return result
+            host_dir = (TILE_CACHE_DIR / "3d" / host).resolve()
+            base_url = f"https://{host}/{path.relative_to(host_dir)}"
+            references: list[Path] = []
+            nodes = [root]
+            while nodes:
+                node = nodes.pop()
+                nodes.extend(child for child in node.get("children", []) if isinstance(child, dict))
+                content = node.get("content")
+                uri = content.get("uri") if isinstance(content, dict) else None
+                if not isinstance(uri, str) or not uri:
+                    continue
+                parsed = urlsplit(urljoin(base_url, uri))
+                if parsed.scheme != "https" or not parsed.hostname:
+                    return result
+                asset_path = unquote(parsed.path).lstrip("/")
+                if validate_3d_tile_target(parsed.hostname, asset_path):
+                    return result
+                reference, _, _ = provider_3d_paths(parsed.hostname, asset_path, parsed.query)
+                if not reference.is_file():
+                    return result
+                references.append(reference)
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            logger.warning("Cannot cache recovered 3D descriptor %s: %s", path, error)
+            return result
+
+        with _recovery_cache_lock:
+            _recovery_cache[key] = (result, tuple(references))
+            _recovery_cache.move_to_end(key)
+            if len(_recovery_cache) > 128:
+                _recovery_cache.popitem(last=False)
+        return result
+
+
 def tile_3d_file_response(
     path: Path,
     asset_path: str,
@@ -800,6 +1044,7 @@ def tile_3d_file_response(
     volatile: bool = False,
     prune_uncached_children: bool = False,
     host: str = "",
+    recover_cached_versions: bool = False,
 ) -> Response:
     """Build a Response for a cached 3D tile or descriptor."""
     max_age = max(60, int(float(metadata.get("expires_at", time.time() + 60)) - time.time()))
@@ -811,7 +1056,12 @@ def tile_3d_file_response(
         "X-Tile-Source": "photorealistic3d",
     }
     if prune_uncached_children and host and asset_path.lower().endswith(".json"):
-        pruned_bytes = prune_uncached_3d_tileset_bytes(path.read_bytes(), host=host, current_json_path=path)
+        raw_bytes = path.read_bytes()
+        pruned_bytes = (
+            recovered_google_tileset_bytes(raw_bytes, host.strip().lower(), path)
+            if recover_cached_versions
+            else prune_uncached_3d_tileset_bytes(raw_bytes, host=host, current_json_path=path)
+        )
         return Response(content=pruned_bytes, media_type=media_type, headers=headers)
     return FileResponse(
         path,

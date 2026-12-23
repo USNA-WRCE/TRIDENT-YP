@@ -1,4 +1,4 @@
-import type { Command } from "./types";
+import type { Command, VirtualCameraConfig, VirtualCameraMount } from "./types";
 
 export interface ServerSettings {
   cesium_ion_configured?: boolean;
@@ -607,6 +607,64 @@ export async function triggerMOB(vehicleId?: string, trackSeconds?: number, swat
     return { ok: false, error: err.error ?? `HTTP ${response.status}` };
   }
   return response.json();
+}
+
+// ===== Virtual 3D Cameras API =====
+
+export async function listVirtualCameras(vehicleId?: string): Promise<VirtualCameraConfig[]> {
+  const qs = vehicleId ? `?vehicle_id=${encodeURIComponent(vehicleId)}` : "";
+  const response = await apiFetch(`/api/virtual-cameras${qs}`, { headers: getAuthHeaders() });
+  if (!response.ok) return [];
+  const data = await response.json() as { virtual_cameras?: VirtualCameraConfig[] };
+  return data.virtual_cameras ?? [];
+}
+
+export async function upsertVirtualCamera(
+  cameraId: string,
+  payload: {
+    vehicle_id: string;
+    name?: string;
+    enabled?: boolean;
+    fps?: number;
+    width?: number;
+    height?: number;
+    mount?: VirtualCameraMount;
+  },
+): Promise<VirtualCameraConfig> {
+  const response = await apiFetch(`/api/virtual-cameras/${encodeURIComponent(cameraId)}`, {
+    method: "PUT",
+    headers: getAuthHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({})) as { virtual_camera?: VirtualCameraConfig; error?: string };
+  if (!response.ok || !data.virtual_camera) {
+    throw new Error(data.error ?? `Failed to save virtual camera (${response.status})`);
+  }
+  return data.virtual_camera;
+}
+
+export async function deleteVirtualCamera(cameraId: string): Promise<void> {
+  const response = await apiFetch(`/api/virtual-cameras/${encodeURIComponent(cameraId)}`, {
+    method: "DELETE",
+    headers: getAuthHeaders(),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(data.error ?? `Failed to delete virtual camera (${response.status})`);
+  }
+}
+
+export async function setVirtualCameraActive(cameraId: string, active: boolean): Promise<VirtualCameraConfig> {
+  const action = active ? "start" : "stop";
+  const response = await apiFetch(`/api/virtual-cameras/${encodeURIComponent(cameraId)}/activation/${action}`, {
+    method: "POST",
+    headers: getAuthHeaders(),
+  });
+  const data = await response.json() as { virtual_camera?: VirtualCameraConfig; error?: string };
+  if (!response.ok || !data.virtual_camera) {
+    throw new Error(data.error ?? `Failed to ${action} virtual camera (${response.status})`);
+  }
+  return data.virtual_camera;
 }
 
 // ---------------------------------------------------------------------------

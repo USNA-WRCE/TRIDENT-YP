@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Vehicle } from "../types";
 import { rewrite3DTileUrl } from "./map/mapScale";
-import { hudCameraPose } from "./hudCamera";
+import { hudCameraPose, virtualCameraPose } from "./hudCamera";
 import { VehicleHud } from "./VehicleHud";
 
 const vehicle: Vehicle = {
@@ -24,6 +24,18 @@ describe("vehicle 3D HUD", () => {
     expect(hudCameraPose({ ...vehicle, position: { latitude: 91, longitude: 0, altitude: 0 } }, 0)).toBeNull();
     expect(hudCameraPose({ ...vehicle, pitch: NaN }, 0)).toBeNull();
     expect(hudCameraPose(vehicle, NaN)).toBeNull();
+  });
+
+  it("translates the virtual camera in the vehicle body frame and applies its mount angle", () => {
+    const level = { ...vehicle, heading: 0, pitch: 0, roll: 0 };
+    const pose = virtualCameraPose(level, 25, { forward_m: 100, right_m: 0, up_m: 2, yaw_deg: 90 });
+    expect(pose).not.toBeNull();
+    expect(pose!.latitude).toBeGreaterThan(level.position!.latitude);
+    expect(pose!.longitude).toBeCloseTo(level.position!.longitude, 6);
+    expect(pose!.height).toBe(67);
+    expect(pose!.heading).toBeCloseTo(90);
+    expect(pose!.pitch).toBeCloseTo(0);
+    expect(pose!.roll).toBeCloseTo(0);
   });
 
   it("keeps the instrument overlay while toggling the artificial horizon", () => {
