@@ -381,6 +381,11 @@ def public_video_stream(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def video_stream_update_payload(entry: dict[str, Any]) -> dict[str, Any]:
+    video = public_video_stream(entry)
+    return public_vehicle({"vehicle_id": video["vehicle_id"], "video": video})["video"]
+
+
 # ---------------------------------------------------------------------------
 # MAVLink camera discovery
 #
@@ -476,7 +481,7 @@ async def publish_camera_stream_if_reachable(vehicle_id: str, camera_host: str) 
     if not reachable:
         return False
     entry = upsert_video_stream(vehicle_id, {"playback_url": canonical_whep_url(camera_host)})
-    await broadcast_ui({"op": "video_stream_update", "video": public_video_stream(entry)})
+    await broadcast_ui({"op": "video_stream_update", "video": video_stream_update_payload(entry)})
     return True
 
 
@@ -1754,7 +1759,7 @@ async def put_video_stream(vehicle_id: str, payload: dict[str, Any] = Body(defau
         )
 
     entry = upsert_video_stream(vehicle_id, payload)
-    await broadcast_ui({"op": "video_stream_update", "video": public_video_stream(entry)})
+    await broadcast_ui({"op": "video_stream_update", "video": video_stream_update_payload(entry)})
     return JSONResponse({"ok": True, "stream": public_video_stream(entry)})
 
 

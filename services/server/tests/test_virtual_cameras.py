@@ -1,5 +1,6 @@
-from unittest.mock import patch
+import asyncio
 import time
+from unittest.mock import AsyncMock, patch
 
 from starlette.websockets import WebSocketDisconnect
 
@@ -134,3 +135,29 @@ class VirtualCameraTests(DatabaseTestCase):
             [stream["url"] for stream in snapshot["video"]["streams"]],
             ["http://camera/whep", "virtual3d://cam1"],
         )
+
+    def test_physical_camera_updates_preserve_virtual_streams(self):
+        response = self.client.put("/api/virtual-cameras/cam1", json={"vehicle_id": "boat"})
+        self.assertEqual(response.status_code, 200)
+        self.addCleanup(main.video_streams.pop, "boat", None)
+        with patch.object(main, "broadcast_ui", new_callable=AsyncMock) as broadcast:
+            response = self.client.put("/api/video/streams/boat", json={"playback_url": "http://camera/whep"})
+            self.assertEqual(response.status_code, 200)
+            update = broadcast.call_args.args[0]["video"]
+            self.assertEqual([stream["url"] for stream in update["streams"]], [
+                "http://camera/whep", "virtual3d://cam1",
+            ])
+
+        with patch.object(main, "broadcast_ui", new_callable=AsyncMock) as broadcast, \
+             patch.object(main, "probe_camera_reachable", new_callable=AsyncMock, return_value=True):
+            self.assertTrue(asyncio.run(main.publish_camera_stream_if_reachable("boat", "camera")))
+            update = broadcast.call_args.args[0]["video"]
+            self.assertEqual([stream["url"] for stream in update["streams"]], [
+                "http://camera:8889/cam/whep", "virtual3d://cam1",
+            ])
+
+    def test_physical_camera_updates_without_enabled_virtual_streams_are_unchanged(self):
+        response = self.client.put("/api/virtual-cameras/cam1", json={"vehicle_id": "boat", "enabled": False})
+        self.assertEqual(response.status_code, 200)
+        entry = {"vehicle_id": "boat", "playback_url": "http://camera/whep", "enabled": True}
+        self.assertEqual(main.video_stream_update_payload(entry), main.public_video_stream(entry))

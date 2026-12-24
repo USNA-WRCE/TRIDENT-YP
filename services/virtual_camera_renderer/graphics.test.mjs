@@ -35,6 +35,20 @@ test("auto mode uses available hardware", async () => {
   assert.ok(chromium.launches[0].includes("--use-angle=vulkan"));
 });
 
+test("WSL D3D12 uses EGL for hardware rendering", async () => {
+  const previous = process.env.GALLIUM_DRIVER;
+  process.env.GALLIUM_DRIVER = "d3d12";
+  try {
+    const chromium = fakeChromium("ANGLE (Microsoft, D3D12 NVIDIA)");
+    await createRendererContext(chromium, "gpu");
+    assert.ok(chromium.launches[0].includes("--use-angle=gl-egl"));
+    assert.ok(!chromium.launches[0].includes("--use-angle=vulkan"));
+  } finally {
+    if (previous === undefined) delete process.env.GALLIUM_DRIVER;
+    else process.env.GALLIUM_DRIVER = previous;
+  }
+});
+
 test("auto mode closes a software GPU probe and falls back", async () => {
   const chromium = fakeChromium("ANGLE (Google, SwiftShader)");
   const result = await createRendererContext(chromium, "auto");

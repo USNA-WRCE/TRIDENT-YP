@@ -568,11 +568,19 @@ For NVIDIA on Linux, install the host NVIDIA driver and configure the NVIDIA Con
 docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up --build -d
 ```
 
-Docker Desktop on Windows requires the WSL 2 backend and supported host drivers for GPU passthrough. Docker documents NVIDIA GPU support for compute workloads; hardware WebGL/Vulkan in this renderer is not guaranteed on Windows. The standard stack can use software rendering when running Linux containers. NVIDIA and Windows GPU configurations have not been verified by this project.
+Docker Desktop on Windows requires the WSL 2 backend and supported host drivers for GPU passthrough. For the NVIDIA WSL D3D12 renderer, add the WSL override after the NVIDIA override:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.nvidia.yml -f docker-compose.nvidia-wsl.yml up --build -d
+```
+
+The WSL override needs `/dev/dxg` and `/usr/lib/wsl` inside Docker Desktop; hardware WebGL is not guaranteed for every driver. Do not use it on native Linux. The standard stack can use software rendering when running Linux containers.
 
 Check `docker compose logs virtual-camera-renderer` after starting a camera to see the selected GPU or software fallback. Set `VIRTUAL_CAMERA_RENDER_MODE=software` to skip GPU probing, or `VIRTUAL_CAMERA_RENDER_MODE=gpu` to require hardware and fail instead of falling back. If an override requests a missing device or NVIDIA runtime, Docker may fail before the renderer can fall back; omit that override or fix the host setup. GPU access and performance depend on the host driver and hardware.
 
 For access from other machines, set `VIRTUAL_CAMERA_PUBLIC_HOST` to the Docker host's reachable IP address or DNS name before starting Compose. To advertise multiple WebRTC addresses instead, set `VIRTUAL_CAMERA_WEBRTC_HOSTS` to a comma-separated list; leave `VIRTUAL_CAMERA_PUBLIC_HOST` unset to use the viewer's current hostname for copied endpoints. The stream endpoints are shown in the viewer:
+
+Firefox may not establish a WebRTC connection when the player is opened on `localhost`. Set `VIRTUAL_CAMERA_PUBLIC_HOST` to the host's reachable non-loopback address and recreate `yp-server` and `mediamtx`; the viewer's player link will then use that address. Update it if the address changes.
 
 - RTSP: `rtsp://<host>:8554/<camera-id>`
 - WebRTC WHEP: `http://<host>:8889/<camera-id>/whep` (also requires UDP port 8189 for ICE)

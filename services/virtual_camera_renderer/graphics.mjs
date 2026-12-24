@@ -1,6 +1,8 @@
 async function launch(chromium, mode) {
   const graphicsArgs = mode === "gpu"
-    ? ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--enable-gpu", "--ignore-gpu-blocklist"]
+    ? (process.env.GALLIUM_DRIVER === "d3d12"
+        ? ["--use-gl=angle", "--use-angle=gl-egl", "--enable-gpu", "--ignore-gpu-blocklist"]
+        : ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--enable-gpu", "--ignore-gpu-blocklist"])
     : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
   const browser = await chromium.launch({
     executablePath: "/usr/bin/chromium",
