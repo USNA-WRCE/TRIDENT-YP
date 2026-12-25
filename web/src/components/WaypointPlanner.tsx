@@ -1,4 +1,5 @@
 import {
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -40,9 +41,13 @@ export function WaypointPlanner({
   const [dispatchAltitudeOffset, setDispatchAltitudeOffset] = usePersistentState("wp-altitude-offset", 15);
   const [circleRadius, setCircleRadius] = usePersistentState("wp-circle-radius", 30);
   const [circleWaypointCount, setCircleWaypointCount] = usePersistentState("wp-circle-count", 8);
-  const previewWaypoints = faceInward
+  const previewWaypoints = useMemo(() => faceInward
     ? waypoints.map((waypoint) => ({ ...waypoint, yaw: yawTowardOrigin(waypoint.x, waypoint.y) }))
-    : waypoints;
+    : waypoints, [waypoints, faceInward]);
+  const preview3DWaypoints = useMemo(
+    () => applyDispatchAltitudeOffset(previewWaypoints, dispatchAltitudeOffset),
+    [previewWaypoints, dispatchAltitudeOffset],
+  );
   const importFileRef = useRef<HTMLInputElement>(null);
   const updateWaypoint = (id: string, updates: Partial<LocalWaypoint>) =>
     setWaypoints((items) =>
@@ -162,7 +167,7 @@ export function WaypointPlanner({
       >
         <LocalWaypointPreview
           yp={yp}
-          waypoints={previewWaypoints}
+          waypoints={preview3DWaypoints}
           selectedId={selectedId}
           onSelect={setSelectedId}
           cesiumIonToken={cesiumIonToken}

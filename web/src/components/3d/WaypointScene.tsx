@@ -1,7 +1,11 @@
-import { Suspense } from "react";
-import { Canvas } from "@react-three/fiber";
+import { Suspense, useEffect } from "react";
+import { Canvas, useThree } from "@react-three/fiber";
 import { Line, OrbitControls, Sphere, useGLTF } from "@react-three/drei";
+import type { Camera } from "three";
 import { SHIP_MODEL_FORWARD_OFFSET, SHIP_MODEL_SCALE, SHIP_MODEL_URL } from "./shipModel";
+
+export const DEFAULT_PREVIEW_CAMERA_POSITION: [number, number, number] = [60, 50, 60];
+export const PREVIEW_VERTICAL_FOV_DEGREES = 45;
 
 interface SceneWaypoint {
   id: string;
@@ -16,10 +20,24 @@ function ShipModel({ modelUrl }: { modelUrl: string }) {
   return <primitive object={scene} scale={SHIP_MODEL_SCALE} rotation={[-Math.PI / 2, 0, 0]} position={[0, -2, SHIP_MODEL_FORWARD_OFFSET]} />;
 }
 
-export function WaypointScene({ waypoints, selectedId }: { waypoints: SceneWaypoint[]; selectedId: string | null }) {
+function CameraTracker({ onCameraReady }: { onCameraReady?: (camera: Camera | null) => void }) {
+  const camera = useThree((state) => state.camera);
+  useEffect(() => {
+    onCameraReady?.(camera);
+    return () => onCameraReady?.(null);
+  }, [camera, onCameraReady]);
+  return null;
+}
+
+export function WaypointScene({ waypoints, selectedId, onCameraReady }: {
+  waypoints: SceneWaypoint[];
+  selectedId: string | null;
+  onCameraReady?: (camera: Camera | null) => void;
+}) {
   const linePoints = waypoints.map((waypoint) => [-waypoint.x, waypoint.z, waypoint.y] as [number, number, number]);
   return (
-    <Canvas camera={{ position: [60, 50, 60], fov: 45 }}>
+    <Canvas camera={{ position: DEFAULT_PREVIEW_CAMERA_POSITION, fov: PREVIEW_VERTICAL_FOV_DEGREES }}>
+      <CameraTracker onCameraReady={onCameraReady} />
       <ambientLight intensity={0.5} />
       <directionalLight position={[10, 10, 5]} intensity={1.5} />
       <Suspense fallback={<mesh position={[0, 0, 0]}><boxGeometry args={[2, 2, 2]} /><meshStandardMaterial color="#f97316" wireframe /></mesh>}>

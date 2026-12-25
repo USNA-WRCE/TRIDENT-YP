@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test("Pages demo opens without a server and renders telemetry and both planners", async ({ page }) => {
   const errors: string[] = [];
@@ -95,7 +95,7 @@ test("3D layer reports runtime failure and can retry after switching layers", as
   expect(attempts).toBe(2);
 });
 
-test("3D layer preserves the map center and updates vehicles on the sampled surface", async ({ page }) => {
+async function installMockCesium(page: Page) {
   await page.addInitScript(() => {
     const storageGet = Storage.prototype.getItem;
     Storage.prototype.getItem = function (key) {
@@ -154,9 +154,23 @@ test("3D layer preserves the map center and updates vehicles on the sampled surf
         };
         this.camera = {
           target: cartesian(0, 0), positionCartographic: { height: 550 }, heading: 0, pitch: -90,
-          position: { x: 0, y: 0, z: 150 }, positionWC: {}, frustum: { fovy: Math.PI / 3 },
+          position: { x: 0, y: 0, z: 150 }, positionWC: {},
+          frustum: {
+            fov: Math.PI / 3,
+            get fovy() {
+              const aspect = canvas.clientWidth / canvas.clientHeight;
+              return aspect > 1 ? 2 * Math.atan(Math.tan(this.fov / 2) / aspect) : this.fov;
+            },
+          },
           moveEnd: event,
-          lookAt(target: Position) { this.target = target; },
+          lookAt(target: Position, offset: { heading: number; pitch: number; range: number }) {
+            this.target = target;
+            if ((window as any).__holdLocalTiles) {
+              this.heading = offset.heading;
+              this.pitch = offset.pitch;
+              this.position = { x: 0, y: 0, z: offset.range };
+            }
+          },
           lookAtTransform() {},
           pickEllipsoid() { return this.target; },
         };
@@ -204,7 +218,10 @@ test("3D layer preserves the map center and updates vehicles on the sampled surf
       Transforms: { headingPitchRollQuaternion: (_position: Position, heading: unknown) => heading },
       createGooglePhotorealistic3DTileset: async () => ({
         tileFailed: event,
-        tileVisible: { addEventListener: (callback: () => void) => setTimeout(callback, 0) },
+        tileVisible: { addEventListener: (callback: () => void) => {
+          if ((window as any).__holdLocalTiles) (window as any).__showLocalTiles = callback;
+          else setTimeout(callback, 0);
+        } },
       }),
       PolylineDashMaterialProperty: class {}, PolylineArrowMaterialProperty: class {}, defined: (value: unknown) => value != null,
     };
@@ -216,7 +233,10 @@ test("3D layer preserves the map center and updates vehicles on the sampled surf
       await route.fulfill({ contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=", "base64") });
     }
   });
+}
 
+test("3D layer preserves the map center and updates vehicles on the sampled surface", async ({ page }) => {
+  await installMockCesium(page);
   await page.goto("./");
   const map = page.locator(".leaflet-container");
   const bounds = (await map.boundingBox())!;
@@ -300,8 +320,10 @@ test("3D layer preserves the map center and updates vehicles on the sampled surf
   });
   await page.waitForTimeout(1200);
   await expect(page.getByText("Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.")).toBeHidden();
+  const surfaceWarning = page.waitForEvent("console", { predicate: (message) => message.type() === "warning" && message.text().startsWith("Surface height unavailable") });
   await page.evaluate(() => { (window as any).__testViewer.scene.sampleHeight = () => undefined; });
-  await expect(page.getByText("Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.")).toBeVisible();
+  await surfaceWarning;
+  await expect(page.getByText("Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.")).toHaveCount(0);
   await page.evaluate(() => { (window as any).__testViewer.scene.sampleHeight = () => 62; });
   await expect(page.getByText("Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.")).toBeHidden();
   await expect.poll(() => page.evaluate(() => (window as any).__testViewer.entities.getById("vehicle:yp").position.getValue().height)).toBeCloseTo(62.1, 5);
@@ -339,7 +361,7 @@ test("3D layer preserves the map center and updates vehicles on the sampled surf
   await expect.poll(() => page.evaluate(() => {
     const viewer = (window as any).__testViewer;
     return viewer.entities.values.filter((e: any) => e.id.startsWith("local-wp:")).map((e: any) => e.position.getValue().height);
-  })).toEqual([50, 39]);
+  })).toEqual([65, 54]);
   const preview = await page.evaluate(() => {
     const viewer = (window as any).__testViewer;
     const points = viewer.entities.values.filter((e: any) => e.id.startsWith("local-wp:"));
@@ -368,4 +390,90 @@ test("3D layer preserves the map center and updates vehicles on the sampled surf
   await expect(page.getByText("3D tiles unavailable; showing the local preview.")).toBeVisible();
   await expect(page.getByTestId("photorealistic-3d-map")).toHaveCount(0);
   await expect(page.locator("canvas")).toBeVisible();
+});
+
+test("local waypoint preview uses dispatch altitudes without a surface warning banner", async ({ page }) => {
+  await installMockCesium(page);
+  await page.goto("./");
+  await page.getByTitle("Local Waypoint Planner", { exact: true }).click();
+  await expect(page.getByTestId("photorealistic-3d-map")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as any).__testViewer.camera.target.height)).toBe(42);
+
+  const waypointHeights = () => page.evaluate(() => (window as any).__testViewer.entities.values
+    .filter((entity: any) => entity.id.startsWith("local-wp:"))
+    .map((entity: any) => entity.position.getValue().height)
+    .sort((a: number, b: number) => a - b));
+
+  await page.getByRole("button", { name: "Generate Circle" }).click();
+  await expect(page.getByTitle("Waypoint 1: 15 m above YP")).toBeVisible();
+  await expect.poll(waypointHeights).toEqual(Array(8).fill(57));
+  await page.getByLabel("Dispatch altitude offset in metres").fill("22");
+  await expect(page.getByTitle("Waypoint 1: 22 m above YP")).toBeVisible();
+  await expect.poll(waypointHeights).toEqual(Array(8).fill(64));
+
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "local.json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({
+      format: "yp-local-waypoint-plan", version: 3, dispatch_altitude_offset_m: 15,
+      waypoints: [{ x: 10, y: 0, z: 8, yaw_deg: 90 }, { x: 0, y: 20, z: -3, yaw_deg: 0 }],
+    })),
+  });
+  await expect.poll(waypointHeights).toEqual([54, 65]);
+  await page.getByLabel("Dispatch altitude offset in metres").fill("0");
+  await expect.poll(waypointHeights).toEqual([39, 50]);
+
+  const surfaceWarning = page.waitForEvent("console", { predicate: (message) => message.type() === "warning" && message.text().startsWith("Surface height unavailable") });
+  await page.evaluate(() => { (window as any).__testViewer.scene.sampleHeight = () => undefined; });
+  await surfaceWarning;
+  await expect(page.getByText("Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.")).toHaveCount(0);
+  expect(await waypointHeights()).toEqual([39, 50]);
+  await page.evaluate(() => { (window as any).__testViewer.scene.sampleHeight = () => 62; });
+  await expect.poll(waypointHeights).toEqual([59, 70]);
+});
+
+test("local planner preserves the preview camera when 3D tiles appear", async ({ page }) => {
+  await installMockCesium(page);
+  await page.goto("./");
+  await page.evaluate(() => { (window as any).__holdLocalTiles = true; });
+  await page.getByTitle("Local Waypoint Planner", { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__showLocalTiles)).toBe("function");
+
+  const initialCamera = await page.evaluate(() => {
+    const camera = (window as any).__testViewer.camera;
+    return { heading: camera.heading, pitch: camera.pitch, range: camera.position.z, verticalFov: camera.frustum.fovy };
+  });
+  expect(Math.sin(initialCamera.heading)).toBeCloseTo(Math.sin((330 + 135) * Math.PI / 180), 5);
+  expect(Math.cos(initialCamera.heading)).toBeCloseTo(Math.cos((330 + 135) * Math.PI / 180), 5);
+  expect(initialCamera.pitch).toBeCloseTo(-Math.atan2(50, Math.hypot(60, 60)), 5);
+  expect(initialCamera.range).toBeCloseTo(Math.hypot(60, 50, 60), 5);
+  expect(initialCamera.verticalFov).toBeCloseTo(Math.PI / 4, 5);
+
+  const fallbackCanvas = page.locator("canvas").first();
+  const bounds = (await fallbackCanvas.boundingBox())!;
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width / 2 + 80, bounds.y + bounds.height / 2 + 30, { steps: 8 });
+  await page.mouse.up();
+  await page.mouse.wheel(0, -250);
+  await page.waitForTimeout(300);
+  await page.evaluate(() => (window as any).__showLocalTiles());
+
+  await expect(page.getByTestId("photorealistic-3d-map")).toBeVisible();
+  const transitionedCamera = await page.evaluate(() => {
+    const camera = (window as any).__testViewer.camera;
+    return { heading: camera.heading, pitch: camera.pitch, range: camera.position.z, verticalFov: camera.frustum.fovy };
+  });
+  expect(transitionedCamera.heading).not.toBeCloseTo(initialCamera.heading, 2);
+  expect(transitionedCamera.pitch).not.toBeCloseTo(initialCamera.pitch, 2);
+  expect(transitionedCamera.range).toBeLessThan(initialCamera.range);
+  expect(transitionedCamera.verticalFov).toBeCloseTo(Math.PI / 4, 5);
+
+  await page.setViewportSize({ width: 360, height: 1400 });
+  await expect.poll(() => page.evaluate(() => {
+    const canvas = (window as any).__testViewer.scene.canvas;
+    return canvas.clientWidth / canvas.clientHeight;
+  })).toBeLessThan(1);
+  await expect.poll(() => page.evaluate(() => (window as any).__testViewer.camera.frustum.fovy)).toBeCloseTo(Math.PI / 4, 5);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(() => page.evaluate(() => (window as any).__testViewer.camera.frustum.fovy)).toBeCloseTo(Math.PI / 4, 5);
 });

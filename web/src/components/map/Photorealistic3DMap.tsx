@@ -246,6 +246,8 @@ export interface Photorealistic3DMapProps {
     selectedId: string | null;
     onSelect: (id: string) => void;
     onAvailabilityChange: (available: boolean) => void;
+    getCameraOffset: () => { x: number; y: number; z: number } | null;
+    verticalFov: number;
   };
 }
 
@@ -334,6 +336,8 @@ export function Photorealistic3DMap({
   referenceVehicleIdRef.current = yp?.vehicle_id ?? vehicles.find((vehicle) => vehicle.vehicle_type === "yp" || vehicle.vehicle_type === "usv")?.vehicle_id;
   const surfaceHeightsRef = useRef(surfaceHeights);
   surfaceHeightsRef.current = surfaceHeights;
+  const ypRef = useRef(yp);
+  ypRef.current = yp;
   const waypointsByIdRef = useRef<Record<string, WaypointMarker>>({});
   waypointsByIdRef.current = waypointMarkers;
   const surfaceVesselStatesRef = useRef(new Map<string, { position: unknown; orientation: unknown }>());
@@ -341,6 +345,38 @@ export function Photorealistic3DMap({
   const overlayPointStatesRef = useRef(new Map<string, { position: unknown; color: string; size: number; text?: string }>());
   const initialViewportRef = useRef({ center, zoom });
   initialViewportRef.current = { center, zoom };
+
+  const syncLocalPreviewFieldOfView = () => {
+    const viewer = viewerRef.current;
+    const verticalFov = callbacksRef.current.localPreview?.verticalFov;
+    if (!viewer || verticalFov == null || viewer.isDestroyed()) return;
+    const { clientWidth, clientHeight } = viewer.scene.canvas;
+    if (!clientWidth || !clientHeight) return;
+    const aspectRatio = clientWidth / clientHeight;
+    // Cesium's fov is horizontal for landscape viewports, unlike Three's vertical fov.
+    viewer.camera.frustum.fov = aspectRatio > 1
+      ? 2 * Math.atan(Math.tan(verticalFov / 2) * aspectRatio)
+      : verticalFov;
+  };
+
+  const syncLocalPreviewCamera = () => {
+    const viewer = viewerRef.current;
+    const Cesium = cesiumRef.current;
+    const ship = ypRef.current;
+    const offset = callbacksRef.current.localPreview?.getCameraOffset();
+    if (!viewer || !Cesium || !ship?.position || ship.heading == null || !offset) return;
+
+    const horizontal = Math.hypot(offset.x, offset.z);
+    const range = Math.hypot(horizontal, offset.y);
+    if (range === 0) return;
+    // Three's +X is ship-left and +Z is forward; Cesium heading points toward the target.
+    const heading = ship.heading * Math.PI / 180 + Math.atan2(-offset.x, offset.z) + Math.PI;
+    const pitch = -Math.atan2(offset.y, horizontal);
+    viewer.camera.lookAt(
+      Cesium.Cartesian3.fromDegrees(ship.position.longitude, ship.position.latitude, surfaceHeightsRef.current[ship.vehicle_id] ?? 0),
+      new Cesium.HeadingPitchRange(heading, pitch, range),
+    );
+  };
 
   // 1. Load Cesium runtime and create Viewer
   useEffect(() => {
@@ -384,9 +420,14 @@ export function Photorealistic3DMap({
         );
         if (isLocalPreview) {
           viewer.scene.screenSpaceCameraController.enableTranslate = false;
+          syncLocalPreviewFieldOfView();
+          syncLocalPreviewCamera();
         } else {
           viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
         }
+
+        const resizeObserver = isLocalPreview ? new ResizeObserver(syncLocalPreviewFieldOfView) : null;
+        resizeObserver?.observe(viewer.scene.canvas);
 
         const pickSurface = (windowPosition: { x: number; y: number }) => {
           const cartesian =
@@ -482,6 +523,7 @@ export function Photorealistic3DMap({
         setRuntimeReady(true);
 
         disposeEvents = () => {
+          resizeObserver?.disconnect();
           if (viewportRef.current === readViewport) viewportRef.current = null;
           viewer.camera.moveEnd.removeEventListener(onMoveEnd);
           handler.destroy();
@@ -545,6 +587,7 @@ export function Photorealistic3DMap({
           tileset.tileVisible.addEventListener(() => {
             if (cancelled || visible) return;
             visible = true;
+            syncLocalPreviewCamera();
             callbacksRef.current.localPreview?.onAvailabilityChange(true);
           });
         }
@@ -1102,6 +1145,12 @@ export function Photorealistic3DMap({
     return () => window.clearInterval(timer);
   }, [runtimeReady]);
 
+  useEffect(() => {
+    if (surfaceHeightUnavailable) {
+      console.warn("Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.");
+    }
+  }, [surfaceHeightUnavailable]);
+
   const handleFitAll = () => {
     const Cesium = cesiumRef.current;
     const viewer = viewerRef.current;
@@ -1197,12 +1246,6 @@ export function Photorealistic3DMap({
               Configure API Key
             </button>
           )}
-        </div>
-      )}
-
-      {surfaceHeightUnavailable && !tilesetError && !statusMessage && (
-        <div className="cesium-key-banner" role="status">
-          Surface height unavailable for one or more vehicle locations; their altitudes may be approximate.
         </div>
       )}
 

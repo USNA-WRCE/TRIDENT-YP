@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Camera } from "three";
 import type { Vehicle } from "../../types";
 import { Photorealistic3DMap, type MapSource } from "../map/Photorealistic3DMap";
-import { WaypointScene } from "./WaypointScene";
+import { DEFAULT_PREVIEW_CAMERA_POSITION, PREVIEW_VERTICAL_FOV_DEGREES, WaypointScene } from "./WaypointScene";
 
 type PreviewWaypoint = { id: string; x: number; y: number; z: number; yaw: number };
 
@@ -17,6 +18,7 @@ export function LocalWaypointPreview({ yp, waypoints, selectedId, onSelect, cesi
 }) {
   const [availability, setAvailability] = useState<"loading" | "available" | "unavailable">("loading");
   const viewportRef = useRef<(() => { center: [number, number]; zoom: number } | null) | null>(null);
+  const cameraRef = useRef<Camera | null>(null);
   const hasCredentials = Boolean(
     mapSource === "cache" || serverIonConfigured || cesiumIonToken?.trim() || googleMapsApiKey?.trim() ||
     (import.meta.env.VITE_CESIUM_ION_TOKEN as string | undefined)?.trim() ||
@@ -37,14 +39,19 @@ export function LocalWaypointPreview({ yp, waypoints, selectedId, onSelect, cesi
   const onAvailabilityChange = useCallback((available: boolean) => {
     setAvailability(available ? "available" : "unavailable");
   }, []);
+  const onCameraReady = useCallback((camera: Camera | null) => { cameraRef.current = camera; }, []);
+  const getCameraOffset = useCallback(() => cameraRef.current?.position ?? {
+    x: DEFAULT_PREVIEW_CAMERA_POSITION[0], y: DEFAULT_PREVIEW_CAMERA_POSITION[1], z: DEFAULT_PREVIEW_CAMERA_POSITION[2],
+  }, []);
   const localPreview = useMemo(() => ({
-    waypoints, selectedId, onSelect, onAvailabilityChange,
-  }), [waypoints, selectedId, onSelect, onAvailabilityChange]);
+    waypoints, selectedId, onSelect, onAvailabilityChange, getCameraOffset,
+    verticalFov: PREVIEW_VERTICAL_FOV_DEGREES * Math.PI / 180,
+  }), [waypoints, selectedId, onSelect, onAvailabilityChange, getCameraOffset]);
   const showTiles = canTryTiles && availability === "available";
 
   return (
     <>
-      {!showTiles && <WaypointScene waypoints={waypoints} selectedId={selectedId} />}
+      {!showTiles && <WaypointScene waypoints={waypoints} selectedId={selectedId} onCameraReady={onCameraReady} />}
       {canTryTiles && availability !== "unavailable" && yp?.position && (
         <div style={{ position: "absolute", inset: 0, opacity: showTiles ? 1 : 0, pointerEvents: showTiles ? "auto" : "none" }}>
           <Photorealistic3DMap

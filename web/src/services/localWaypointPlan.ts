@@ -13,10 +13,10 @@ export interface ImportedLocalWaypointPlan {
   holdLastWaypoint?: boolean;
 }
 
-export function applyDispatchAltitudeOffset(
-  waypoints: LocalPlanWaypoint[],
+export function applyDispatchAltitudeOffset<T extends { z: number }>(
+  waypoints: T[],
   altitudeOffset: number,
-): LocalPlanWaypoint[] {
+): T[] {
   if (!Number.isFinite(altitudeOffset) || altitudeOffset < 0) {
     throw new Error("Dispatch altitude offset must be a non-negative number.");
   }

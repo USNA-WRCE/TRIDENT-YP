@@ -117,7 +117,7 @@ test("3D overlays remain mounted and search grids follow vehicle height", async 
         },
         missionWaypoints: phase === 2 ? [] : [{ id: "a", latitude: 39, longitude: -76, altitude: -8 }, { id: "b", latitude: 39.001, longitude: -76, altitude: 0 }],
         editingMissionWaypointId: phase === 1 ? "b" : "a",
-        localPreview: phase === 2 ? undefined : { waypoints: [{ id: "a", x: 0, y: 0, z: 5, yaw: 0 }, { id: "b", x: 10, y: 0, z: 5, yaw: 0 }], selectedId: phase === 1 ? "b" : "a", onSelect: () => {}, onAvailabilityChange: () => {} },
+        localPreview: phase === 2 ? undefined : { waypoints: [{ id: "a", x: 0, y: 0, z: 5, yaw: 0 }, { id: "b", x: 10, y: 0, z: 5, yaw: 0 }], selectedId: phase === 1 ? "b" : "a", onSelect: () => {}, onAvailabilityChange: () => {}, getCameraOffset: () => null, verticalFov: Math.PI / 4 },
       });
     }
     ReactDOM.createRoot(host).render(React.createElement(Fixture));
